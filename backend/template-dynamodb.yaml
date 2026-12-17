@@ -1,0 +1,375 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Blanket Run DynamoDB tables and indexes. On-demand capacity; tables are retained when the stack is removed.
+
+Parameters:
+  EnablePointInTimeRecovery:
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'false'
+    Description: Enable DynamoDB point-in-time recovery (additional storage cost).
+
+Conditions:
+  UsePointInTimeRecovery: !Equals [!Ref EnablePointInTimeRecovery, 'true']
+
+Resources:
+  UsersTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: Users
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: accountStatus
+          AttributeType: S
+        - AttributeName: roleCreatedAt
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: account-status-role-index
+          KeySchema:
+            - AttributeName: accountStatus
+              KeyType: HASH
+            - AttributeName: roleCreatedAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: INCLUDE
+            NonKeyAttributes: [fullName, email, requestedRole, approvedRole, centreId, createdAt, updatedAt]
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: !If [UsePointInTimeRecovery, true, false]
+      Tags:
+        - Key: Project
+          Value: BlanketRun
+
+  CentresTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: Centres
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: centreId
+          AttributeType: S
+        - AttributeName: entityType
+          AttributeType: S
+        - AttributeName: nameKey
+          AttributeType: S
+      KeySchema:
+        - AttributeName: centreId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: centre-list-index
+          KeySchema:
+            - AttributeName: entityType
+              KeyType: HASH
+            - AttributeName: nameKey
+              KeyType: RANGE
+          Projection:
+            ProjectionType: INCLUDE
+            NonKeyAttributes: [name, status, managerUserId, address, latitude, longitude, contact, updatedAt]
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: !If [UsePointInTimeRecovery, true, false]
+      Tags:
+        - Key: Project
+          Value: BlanketRun
+
+  DonationsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: Donations
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: donationId
+          AttributeType: S
+        - AttributeName: donorUserId
+          AttributeType: S
+        - AttributeName: createdAt
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+        - AttributeName: preferredCentreId
+          AttributeType: S
+        - AttributeName: statusCreatedAt
+          AttributeType: S
+      KeySchema:
+        - AttributeName: donationId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: donor-created-index
+          KeySchema:
+            - AttributeName: donorUserId
+              KeyType: HASH
+            - AttributeName: createdAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: INCLUDE
+            NonKeyAttributes: [status, itemCategory, quantity, condition, preferredCentreId, updatedAt]
+        - IndexName: status-created-index
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+            - AttributeName: createdAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: INCLUDE
+            NonKeyAttributes: [donorUserId, itemCategory, quantity, condition, preferredCentreId, updatedAt]
+        - IndexName: centre-status-created-index
+          KeySchema:
+            - AttributeName: preferredCentreId
+              KeyType: HASH
+            - AttributeName: statusCreatedAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: INCLUDE
+            NonKeyAttributes: [status, donorUserId, itemCategory, quantity, condition, createdAt, updatedAt]
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: !If [UsePointInTimeRecovery, true, false]
+      Tags:
+        - Key: Project
+          Value: BlanketRun
+
+  InventoryTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: Inventory
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: centreId
+          AttributeType: S
+        - AttributeName: itemCategory
+          AttributeType: S
+        - AttributeName: inventoryScope
+          AttributeType: S
+        - AttributeName: centreCategoryKey
+          AttributeType: S
+      KeySchema:
+        - AttributeName: centreId
+          KeyType: HASH
+        - AttributeName: itemCategory
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: inventory-list-index
+          KeySchema:
+            - AttributeName: inventoryScope
+              KeyType: HASH
+            - AttributeName: centreCategoryKey
+              KeyType: RANGE
+          Projection:
+            ProjectionType: INCLUDE
+            NonKeyAttributes: [availableQty, reservedQty, freeQty, updatedAt]
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: !If [UsePointInTimeRecovery, true, false]
+      Tags:
+        - Key: Project
+          Value: BlanketRun
+
+  ShelterRequestsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: ShelterRequests
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: requestId
+          AttributeType: S
+        - AttributeName: shelterUserId
+          AttributeType: S
+        - AttributeName: createdAt
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+        - AttributeName: assignedCentreId
+          AttributeType: S
+        - AttributeName: statusCreatedAt
+          AttributeType: S
+      KeySchema:
+        - AttributeName: requestId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: shelter-created-index
+          KeySchema:
+            - AttributeName: shelterUserId
+              KeyType: HASH
+            - AttributeName: createdAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: INCLUDE
+            NonKeyAttributes: [shelterName, itemCategory, requestedQty, approvedQty, status, assignedCentreId, updatedAt]
+        - IndexName: status-created-index
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+            - AttributeName: createdAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: INCLUDE
+            NonKeyAttributes: [shelterUserId, shelterName, itemCategory, requestedQty, approvedQty, assignedCentreId, updatedAt]
+        - IndexName: centre-status-created-index
+          KeySchema:
+            - AttributeName: assignedCentreId
+              KeyType: HASH
+            - AttributeName: statusCreatedAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: INCLUDE
+            NonKeyAttributes: [status, shelterUserId, shelterName, itemCategory, requestedQty, approvedQty, createdAt, updatedAt]
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: !If [UsePointInTimeRecovery, true, false]
+      Tags:
+        - Key: Project
+          Value: BlanketRun
+
+  TasksTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: Tasks
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: taskId
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+        - AttributeName: createdAt
+          AttributeType: S
+        - AttributeName: volunteerUserId
+          AttributeType: S
+        - AttributeName: statusCreatedAt
+          AttributeType: S
+        - AttributeName: centreId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: taskId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: status-created-index
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+            - AttributeName: createdAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: INCLUDE
+            NonKeyAttributes: [taskType, relatedRecordId, centreId, volunteerUserId, quantity, updatedAt]
+        - IndexName: volunteer-status-created-index
+          KeySchema:
+            - AttributeName: volunteerUserId
+              KeyType: HASH
+            - AttributeName: statusCreatedAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: INCLUDE
+            NonKeyAttributes: [status, taskType, relatedRecordId, centreId, quantity, createdAt, updatedAt]
+        - IndexName: centre-status-created-index
+          KeySchema:
+            - AttributeName: centreId
+              KeyType: HASH
+            - AttributeName: statusCreatedAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: INCLUDE
+            NonKeyAttributes: [status, taskType, relatedRecordId, volunteerUserId, quantity, createdAt, updatedAt]
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: !If [UsePointInTimeRecovery, true, false]
+      Tags:
+        - Key: Project
+          Value: BlanketRun
+
+  ActivityLogsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: ActivityLogs
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: targetKey
+          AttributeType: S
+        - AttributeName: createdAtLogId
+          AttributeType: S
+        - AttributeName: feedKey
+          AttributeType: S
+      KeySchema:
+        - AttributeName: targetKey
+          KeyType: HASH
+        - AttributeName: createdAtLogId
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: activity-feed-index
+          KeySchema:
+            - AttributeName: feedKey
+              KeyType: HASH
+            - AttributeName: createdAtLogId
+              KeyType: RANGE
+          Projection:
+            ProjectionType: INCLUDE
+            NonKeyAttributes: [logId, createdAt, actorUserId, actorRole, eventType, targetType, targetId, summary]
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: !If [UsePointInTimeRecovery, true, false]
+      Tags:
+        - Key: Project
+          Value: BlanketRun
+
+  BlanketRunDynamoDbAccessPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: BlanketRunDynamoDbAccess
+      Description: Data access for the Blanket Run API Lambda execution role.
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - dynamodb:BatchGetItem
+              - dynamodb:BatchWriteItem
+              - dynamodb:DeleteItem
+              - dynamodb:GetItem
+              - dynamodb:PutItem
+              - dynamodb:Query
+              - dynamodb:TransactGetItems
+              - dynamodb:TransactWriteItems
+              - dynamodb:UpdateItem
+            Resource:
+              - !GetAtt UsersTable.Arn
+              - !Sub '${UsersTable.Arn}/index/*'
+              - !GetAtt CentresTable.Arn
+              - !Sub '${CentresTable.Arn}/index/*'
+              - !GetAtt DonationsTable.Arn
+              - !Sub '${DonationsTable.Arn}/index/*'
+              - !GetAtt InventoryTable.Arn
+              - !Sub '${InventoryTable.Arn}/index/*'
+              - !GetAtt ShelterRequestsTable.Arn
+              - !Sub '${ShelterRequestsTable.Arn}/index/*'
+              - !GetAtt TasksTable.Arn
+              - !Sub '${TasksTable.Arn}/index/*'
+              - !GetAtt ActivityLogsTable.Arn
+              - !Sub '${ActivityLogsTable.Arn}/index/*'
+
+Outputs:
+  UsersTableName:
+    Value: !Ref UsersTable
+  CentresTableName:
+    Value: !Ref CentresTable
+  DonationsTableName:
+    Value: !Ref DonationsTable
+  InventoryTableName:
+    Value: !Ref InventoryTable
+  ShelterRequestsTableName:
+    Value: !Ref ShelterRequestsTable
+  TasksTableName:
+    Value: !Ref TasksTable
+  ActivityLogsTableName:
+    Value: !Ref ActivityLogsTable
+  DynamoDbAccessPolicyArn:
+    Value: !Ref BlanketRunDynamoDbAccessPolicy
