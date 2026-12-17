@@ -7,7 +7,7 @@ const categories = [
   { icon: '03', title: 'Sweaters & more', description: 'Every useful winter essential has a place here.' },
 ]
 
-export default function Home({ navigate }) {
+export default function Home({ navigate }: { navigate: (path: string) => void }) {
   return (
     <main>
       <section className="hero-section">
@@ -16,9 +16,9 @@ export default function Home({ navigate }) {
           <h1>Warmth for Everyone.<br /><span>Every Winter.</span></h1>
           <p>Connecting generous hearts, dedicated volunteers and communities to ensure winter essentials reach those who need them most.</p>
           <div className="hero-actions">
-            <button className="button button-primary button-large" type="button" onClick={() => navigate('/register')}>Donate now <ArrowRight size={17} /></button>
-            <button className="button button-secondary button-large" type="button" onClick={() => navigate('/preview/VOLUNTEER')}>Become a volunteer</button>
-            <button className="hero-join-link" type="button" onClick={() => navigate('/register')}>Join Blanket Run <ArrowRight size={15} /></button>
+            <button className="button button-primary button-large" type="button" onClick={() => navigate('/signup')}>Get started <ArrowRight size={17} /></button>
+            <button className="button button-secondary button-large" type="button" onClick={() => navigate('/login')}>Log in</button>
+            <button className="hero-join-link" type="button" onClick={() => navigate('/signup')}>Join Blanket Run <ArrowRight size={15} /></button>
           </div>
           <div className="hero-note"><span className="avatar-stack"><i>R</i><i>A</i><i>M</i></span><span><strong>1,240+</strong> neighbours making a difference</span></div>
         </div>
@@ -58,7 +58,7 @@ export default function Home({ navigate }) {
         <div className="section-wrap">
           <div className="section-heading">
             <div><span className="eyebrow">PASS IT ON</span><h2>What can you share?</h2><p className="section-description">A thoughtful donation goes a long way. Start with what you have.</p></div>
-            <button className="text-link" type="button" onClick={() => navigate('/register')}>See how to donate <ArrowUpRight size={15} /></button>
+            <button className="text-link" type="button" onClick={() => navigate('/needs')}>See what shelters need <ArrowUpRight size={15} /></button>
           </div>
           <div className="category-grid">{categories.map((category) => <article className="category-card" key={category.title}><span>{category.icon}</span><div><h3>{category.title}</h3><p>{category.description}</p></div><ArrowUpRight size={16} /></article>)}</div>
         </div>
@@ -66,10 +66,10 @@ export default function Home({ navigate }) {
 
       <section className="mission-section section-wrap">
         <div className="mission-art"><div className="mission-orbit orbit-one" /><div className="mission-orbit orbit-two" /><div className="mission-sun"><Snowflake size={41} /></div><div className="mission-note">made of<br /><strong>many hands</strong></div></div>
-        <div className="mission-copy"><span className="eyebrow">A WARMER WINTER, TOGETHER</span><h2>More than a donation.<br /><span>A promise to show up.</span></h2><p>Blanket Run makes the journey from your doorstep to someone’s winter a little more human. We connect donors, volunteers, collection centres and local organisations so good intentions become real warmth.</p><div className="mission-points"><span><ShieldCheck size={17} /> Trusted community partners</span><span><MapPin size={17} /> Local, thoughtful distribution</span></div><button className="button button-primary" type="button" onClick={() => navigate('/register')}>Join our community <ArrowRight size={16} /></button></div>
+        <div className="mission-copy"><span className="eyebrow">A WARMER WINTER, TOGETHER</span><h2>More than a donation.<br /><span>A promise to show up.</span></h2><p>Blanket Run makes the journey from your doorstep to someone’s winter a little more human. We connect donors, volunteers, collection centres and local organisations so good intentions become real warmth.</p><div className="mission-points"><span><ShieldCheck size={17} /> Trusted community partners</span><span><MapPin size={17} /> Local, thoughtful distribution</span></div><button className="button button-primary" type="button" onClick={() => navigate('/signup')}>Join our community <ArrowRight size={16} /></button></div>
       </section>
 
-      <section className="volunteer-banner section-wrap"><div><span className="eyebrow">YOUR TIME CAN CHANGE A DAY</span><h2>Be the reason warmth<br />gets there on time.</h2></div><div><p>Pick up a donation. Deliver a bundle. Meet your neighbours. Every task moves warmth forward.</p><button className="button button-light" type="button" onClick={() => navigate('/preview/VOLUNTEER')}>Find your first task <ArrowRight size={16} /></button></div><span className="banner-spark">✳</span></section>
+      <section className="volunteer-banner section-wrap"><div><span className="eyebrow">YOUR TIME CAN CHANGE A DAY</span><h2>Be the reason warmth<br />gets there on time.</h2></div><div><p>Pick up a donation. Deliver a bundle. Meet your neighbours. Every task moves warmth forward.</p><button className="button button-light" type="button" onClick={() => navigate('/board')}>Find your first pickup <ArrowRight size={16} /></button></div><span className="banner-spark">✳</span></section>
     </main>
   )
 }
