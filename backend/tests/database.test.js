@@ -1,0 +1,535 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const test = require("node:test");
+const { TransactWriteCommand, QueryCommand, GetCommand } = require("@aws-sdk/lib-dynamodb");
+const { createDatabase } = require("../src/database");
+const { ConflictError, ValidationError } = require("../src/database/errors");
+
+const tableNames = Object.freeze({
+  users: "Users",
+  centres: "Centres",
+  donations: "Donations",
+  inventory: "Inventory",
+  shelterRequests: "ShelterRequests",
+  tasks: "Tasks",
+  activityLogs: "ActivityLogs",
+});
+
+function createMockClient(handler) {
+  const calls = [];
+  return {
+    calls,
+    async send(command) {
+      calls.push(command);
+      return handler(command, calls.length);
+    },
+  };
+}
+
+function createDb(client, overrides = {}) {
+  let generatedId = 0;
+  return createDatabase({
+    client,
+    tableNames,
+    now: () => new Date("2026-12-17T06:20:00.000Z"),
+    id: () => `generated-${++generatedId}`,
+    ...overrides,
+  });
+}
+
+test("queryPage returns LastEvaluatedKey for the next request", async () => {
+  const startKey = { donationId: "donation-1" };
+  const client = createMockClient((command) => {
+    assert.ok(command instanceof QueryCommand);
+    return { Items: [{ donationId: "donation-2" }], LastEvaluatedKey: startKey };
+  });
+  const db = createDb(client);
+
+  const page = await db.operations.queryPage({ TableName: "Donations" }, { limit: 1 });
+  const nextPage = await db.operations.queryPage({ TableName: "Donations" }, {
+    limit: 1,
+    nextKey: page.nextKey,
+  });
+
+  assert.deepEqual(page, { items: [{ donationId: "donation-2" }], nextKey: startKey });
+  assert.deepEqual(client.calls[1].input.ExclusiveStartKey, startKey);
+  assert.equal(nextPage.nextKey, startKey);
+});
+
+test("queryAll follows every LastEvaluatedKey page", async () => {
+  const key = { userId: "user-1" };
+  const client = createMockClient((_command, call) => call === 1
+    ? { Items: [{ userId: "user-1" }], LastEvaluatedKey: key }
+    : { Items: [{ userId: "user-2" }] });
+  const db = createDb(client);
+
+  const result = await db.operations.queryAll({ TableName: "Users" }, { pageSize: 1 });
+
+  assert.deepEqual(result, { items: [{ userId: "user-1" }, { userId: "user-2" }], nextKey: undefined });
+  assert.equal(client.calls.length, 2);
+  assert.deepEqual(client.calls[1].input.ExclusiveStartKey, key);
+});
+
+test("pending registration atomically reserves a normalized email", async () => {
+  const client = createMockClient((command) => {
+    assert.ok(command instanceof TransactWriteCommand);
+    return {};
+  });
+  const db = createDb(client);
+
+  const user = await db.users.createPendingUser({
+    userId: "cognito-sub-1",
+    fullName: "A User",
+    email: "  User@Example.org ",
+    address: "Bengaluru",
+    requestedRole: "VOLUNTEER",
+  });
+
+  const transaction = client.calls[0].input.TransactItems;
+  assert.equal(transaction.length, 3);
+  assert.equal(transaction[0].Put.Item.userId, "EMAIL#user@example.org");
+  assert.equal(transaction[0].Put.Item.ownerUserId, "cognito-sub-1");
+  assert.equal(transaction[1].Put.Item.userId, "cognito-sub-1");
+  assert.equal(transaction[1].Put.Item.accountStatus, "PENDING");
+  assert.equal(transaction[1].Put.Item.roleCreatedAt, "VOLUNTEER#2026-12-17T06:20:00.000Z#cognito-sub-1");
+  assert.equal(Object.hasOwn(transaction[1].Put.Item, "approvedRole"), false);
+  assert.equal(user.email, "user@example.org");
+});
+
+test("duplicate email reservation is returned as a conflict", async () => {
+  const client = createMockClient((command) => {
+    if (command instanceof TransactWriteCommand) {
+      const error = new Error("condition failed");
+      error.name = "TransactionCanceledException";
+      error.CancellationReasons = [{ Code: "ConditionalCheckFailed" }];
+      throw error;
+    }
+    if (command instanceof GetCommand) {
+      return { Item: { userId: "EMAIL#taken@example.org", ownerUserId: "other-user" } };
+    }
+    throw new Error(`Unexpected command: ${command.constructor.name}`);
+  });
+  const db = createDb(client);
+
+  await assert.rejects(db.users.createPendingUser({
+    userId: "new-user",
+    fullName: "New User",
+    email: "taken@example.org",
+    address: "Bengaluru",
+    requestedRole: "DONOR",
+  }), ConflictError);
+});
+
+test("public registration rejects ADMIN and writes nothing", async () => {
+  const client = createMockClient(() => {
+    throw new Error("No database call is expected");
+  });
+  const db = createDb(client);
+
+  await assert.rejects(db.users.createPendingUser({
+    userId: "cognito-sub-admin",
+    fullName: "Untrusted Admin",
+    email: "admin@example.org",
+    address: "Bengaluru",
+    requestedRole: "ADMIN",
+  }), /requestedRole must be one of/);
+  assert.equal(client.calls.length, 0);
+});
+
+test("user approval changes status, approved role and role GSI value atomically", async () => {
+  const pending = {
+    userId: "cognito-sub-2",
+    requestedRole: "CENTRE",
+    accountStatus: "PENDING",
+    createdAt: "2026-12-16T05:00:00.000Z",
+    roleCreatedAt: "CENTRE#2026-12-16T05:00:00.000Z#cognito-sub-2",
+  };
+  const active = { ...pending, accountStatus: "ACTIVE", approvedRole: "CENTRE" };
+  const client = createMockClient((command, call) => {
+    if (command instanceof GetCommand) return { Item: call === 1 ? pending : active };
+    if (command instanceof TransactWriteCommand) return {};
+    throw new Error(`Unexpected command: ${command.constructor.name}`);
+  });
+  const db = createDb(client);
+
+  await db.users.updateAccountStatus({
+    userId: pending.userId,
+    expectedStatus: "PENDING",
+    status: "ACTIVE",
+    approvedRole: "CENTRE",
+    reviewedBy: "admin-1",
+  });
+
+  const update = client.calls[1].input.TransactItems[0].Update;
+  assert.match(update.UpdateExpression, /#accountStatus = :nextStatus/);
+  assert.match(update.UpdateExpression, /#approvedRole = :approvedRole/);
+  assert.equal(update.ExpressionAttributeValues[":roleCreatedAt"], "CENTRE#2026-12-16T05:00:00.000Z#cognito-sub-2");
+});
+
+test("task claim condition and activity log are written in one transaction", async () => {
+  const task = {
+    taskId: "task-1",
+    taskType: "DONATION_PICKUP",
+    relatedRecordId: "donation-1",
+    centreId: "centre-1",
+    status: "OPEN",
+    statusCreatedAt: "OPEN#2026-12-17T05:00:00.000Z#task-1",
+    createdAt: "2026-12-17T05:00:00.000Z",
+  };
+  const claimed = { ...task, status: "CLAIMED", volunteerUserId: "volunteer-1" };
+  const client = createMockClient((command, call) => {
+    if (command instanceof GetCommand) return { Item: call === 1 ? task : claimed };
+    if (command instanceof TransactWriteCommand) return {};
+    throw new Error(`Unexpected command: ${command.constructor.name}`);
+  });
+  const db = createDb(client);
+
+  const result = await db.tasks.claimTask({
+    taskId: task.taskId,
+    volunteerUserId: "volunteer-1",
+    actor: { actorUserId: "volunteer-1", actorRole: "VOLUNTEER" },
+  });
+
+  const items = client.calls[1].input.TransactItems;
+  assert.equal(items.length, 2);
+  assert.match(items[0].Update.ConditionExpression, /#status = :open/);
+  assert.match(items[0].Update.ConditionExpression, /attribute_not_exists\(#volunteerUserId\)/);
+  assert.equal(items[0].Update.ExpressionAttributeValues[":statusCreatedAt"], "CLAIMED#2026-12-17T05:00:00.000Z#task-1");
+  assert.equal(items[1].Put.Item.eventType, "TASK_CLAIMED");
+  assert.equal(result.volunteerUserId, "volunteer-1");
+});
+
+test("pickup assignment updates the donation, checks the centre and creates a task atomically", async () => {
+  const donation = {
+    donationId: "donation-1",
+    preferredCentreId: "centre-1",
+    itemCategory: "BLANKET",
+    quantity: 2,
+    status: "APPROVED",
+    statusCreatedAt: "APPROVED#2026-12-16T05:00:00.000Z#donation-1",
+    createdAt: "2026-12-16T05:00:00.000Z",
+  };
+  const client = createMockClient((command) => {
+    if (command instanceof GetCommand) return { Item: donation };
+    if (command instanceof TransactWriteCommand) return {};
+    throw new Error(`Unexpected command: ${command.constructor.name}`);
+  });
+  const db = createDb(client);
+
+  const result = await db.donations.assignPickupTask({
+    donationId: donation.donationId,
+    centreId: "centre-1",
+    taskInput: { locations: { pickup: { city: "Bengaluru" } } },
+    actor: { actorUserId: "admin-1", actorRole: "ADMIN" },
+  });
+
+  const items = client.calls[1].input.TransactItems;
+  assert.equal(items.length, 5);
+  assert.equal(items[1].ConditionCheck.TableName, "Centres");
+  assert.equal(items[2].Put.Item.relatedRecordId, donation.donationId);
+  assert.equal(items[2].Put.Item.quantity, donation.quantity);
+  assert.equal(result.task.taskType, "DONATION_PICKUP");
+});
+
+test("pickup completion updates task and donation status in one transaction", async () => {
+  const task = {
+    taskId: "task-1",
+    taskType: "DONATION_PICKUP",
+    relatedRecordId: "donation-1",
+    centreId: "centre-1",
+    volunteerUserId: "volunteer-1",
+    status: "IN_PROGRESS",
+    statusCreatedAt: "IN_PROGRESS#2026-12-16T05:00:00.000Z#task-1",
+    createdAt: "2026-12-16T05:00:00.000Z",
+  };
+  const donation = {
+    donationId: "donation-1",
+    status: "PICKUP_ASSIGNED",
+    statusCreatedAt: "PICKUP_ASSIGNED#2026-12-16T05:00:00.000Z#donation-1",
+    createdAt: "2026-12-16T05:00:00.000Z",
+  };
+  const client = createMockClient((command, call) => {
+    if (command instanceof GetCommand) {
+      return { Item: call === 1 || call === 4 ? task : donation };
+    }
+    if (command instanceof TransactWriteCommand) return {};
+    throw new Error(`Unexpected command: ${command.constructor.name}`);
+  });
+  const db = createDb(client);
+
+  await db.tasks.completeDonationPickup({
+    taskId: task.taskId,
+    actor: { actorUserId: "volunteer-1", actorRole: "VOLUNTEER" },
+  });
+
+  const items = client.calls[2].input.TransactItems;
+  assert.equal(items.length, 4);
+  assert.equal(items[0].Update.ExpressionAttributeValues[":completed"], "COMPLETED");
+  assert.equal(items[1].Update.ExpressionAttributeValues[":pickedUp"], "PICKED_UP");
+  assert.equal(items[1].Update.ExpressionAttributeValues[":donationStatusCreatedAt"], "PICKED_UP#2026-12-16T05:00:00.000Z#donation-1");
+});
+
+test("request approval reserves stock, updates request, creates task and log atomically", async () => {
+  const request = {
+    requestId: "request-1",
+    itemCategory: "BLANKET",
+    assignedCentreId: "centre-1",
+    requestedQty: 10,
+    approvedQty: 2,
+    status: "PARTIALLY_APPROVED",
+    statusCreatedAt: "PARTIALLY_APPROVED#2026-12-16T05:00:00.000Z#request-1",
+    createdAt: "2026-12-16T05:00:00.000Z",
+  };
+  const client = createMockClient((command, call) => {
+    if (command instanceof GetCommand) return { Item: request };
+    if (command instanceof TransactWriteCommand) return {};
+    throw new Error(`Unexpected command: ${command.constructor.name}`);
+  });
+  const db = createDb(client);
+
+  await db.requests.approveAndReserve({
+    requestId: request.requestId,
+    centreId: "centre-1",
+    quantityToApprove: 3,
+    expectedStatus: "PARTIALLY_APPROVED",
+    expectedApprovedQty: 2,
+    deliveryTask: { locations: { dropoff: { city: "Bengaluru" } } },
+    actor: { actorUserId: "centre-manager", actorRole: "CENTRE" },
+  });
+
+  const items = client.calls[1].input.TransactItems;
+  assert.equal(items.length, 4);
+  assert.match(items[0].Update.ConditionExpression, /#freeQty >= :quantity/);
+  assert.match(items[1].Update.ConditionExpression, /#approvedQty = :expectedApprovedQty/);
+  assert.equal(items[1].Update.ExpressionAttributeValues[":newApprovedQty"], 5);
+  assert.equal(items[1].Update.ExpressionAttributeValues[":statusCreatedAt"], "PARTIALLY_APPROVED#2026-12-16T05:00:00.000Z#request-1");
+  assert.equal(items[2].Put.Item.taskType, "DONATION_DELIVERY");
+  assert.equal(items[3].Put.Item.eventType, "REQUEST_APPROVED");
+});
+
+test("request approval rejects stale expected quantities before transacting", async () => {
+  const request = {
+    requestId: "request-1",
+    itemCategory: "BLANKET",
+    assignedCentreId: "centre-1",
+    requestedQty: 10,
+    approvedQty: 2,
+    status: "PARTIALLY_APPROVED",
+  };
+  const client = createMockClient((command) => {
+    if (command instanceof GetCommand) return { Item: request };
+    throw new Error("A stale approval must not write");
+  });
+  const db = createDb(client);
+
+  await assert.rejects(db.requests.approveAndReserve({
+    requestId: request.requestId,
+    centreId: "centre-1",
+    quantityToApprove: 3,
+    expectedStatus: "PARTIALLY_APPROVED",
+    expectedApprovedQty: 0,
+    deliveryTask: { locations: { dropoff: { city: "Bengaluru" } } },
+    actor: { actorUserId: "centre-manager", actorRole: "CENTRE" },
+  }), ConflictError);
+  assert.equal(client.calls.length, 1);
+});
+
+test("status updates refresh the donation composite GSI key atomically", async () => {
+  const donation = {
+    donationId: "donation-1",
+    status: "PENDING",
+    statusCreatedAt: "PENDING#2026-12-17T05:00:00.000Z#donation-1",
+    createdAt: "2026-12-17T05:00:00.000Z",
+  };
+  const approved = { ...donation, status: "APPROVED" };
+  const client = createMockClient((command, call) => {
+    if (command instanceof GetCommand) return { Item: call === 1 ? donation : approved };
+    if (command instanceof TransactWriteCommand) return {};
+    throw new Error(`Unexpected command: ${command.constructor.name}`);
+  });
+  const db = createDb(client);
+
+  await db.donations.updateStatus({
+    donationId: donation.donationId,
+    expectedStatus: "PENDING",
+    status: "APPROVED",
+    actor: { actorUserId: "admin-1", actorRole: "ADMIN" },
+  });
+
+  const update = client.calls[1].input.TransactItems[0].Update;
+  assert.match(update.UpdateExpression, /#statusCreatedAt = :statusCreatedAt/);
+  assert.equal(update.ExpressionAttributeValues[":statusCreatedAt"], "APPROVED#2026-12-17T05:00:00.000Z#donation-1");
+  assert.match(update.ConditionExpression, /#status = :expectedStatus/);
+});
+
+test("delivery completion atomically spends reserved inventory and updates status index keys", async () => {
+  const task = {
+    taskId: "delivery-1",
+    taskType: "DONATION_DELIVERY",
+    relatedRecordId: "request-1",
+    centreId: "centre-1",
+    volunteerUserId: "volunteer-1",
+    quantity: 5,
+    status: "IN_PROGRESS",
+    statusCreatedAt: "IN_PROGRESS#2026-12-16T05:00:00.000Z#delivery-1",
+    createdAt: "2026-12-16T05:00:00.000Z",
+  };
+  const request = {
+    requestId: "request-1",
+    itemCategory: "BLANKET",
+    assignedCentreId: "centre-1",
+    requestedQty: 10,
+    approvedQty: 5,
+    deliveredQty: 0,
+    status: "OUT_FOR_DELIVERY",
+    statusCreatedAt: "OUT_FOR_DELIVERY#2026-12-16T05:00:00.000Z#request-1",
+    createdAt: "2026-12-16T05:00:00.000Z",
+  };
+  const client = createMockClient((command, call) => {
+    if (command instanceof GetCommand) return { Item: call === 1 || call === 4 ? task : request };
+    if (command instanceof TransactWriteCommand) return {};
+    throw new Error(`Unexpected command: ${command.constructor.name}`);
+  });
+  const db = createDb(client);
+
+  await db.requests.completeDeliveryTask({
+    taskId: task.taskId,
+    actor: { actorUserId: "volunteer-1", actorRole: "VOLUNTEER" },
+  });
+
+  const transaction = client.calls[2].input.TransactItems;
+  assert.equal(transaction.length, 4);
+  assert.match(transaction[1].Update.UpdateExpression, /#availableQty = #availableQty - :quantity/);
+  assert.match(transaction[1].Update.UpdateExpression, /#reservedQty = #reservedQty - :quantity/);
+  assert.equal(transaction[1].Update.Key.itemCategory, "BLANKET");
+  assert.equal(transaction[2].Update.ExpressionAttributeValues[":deliveredQty"], 5);
+  assert.equal(transaction[2].Update.ExpressionAttributeValues[":status"], "PARTIALLY_APPROVED");
+  assert.equal(
+    transaction[2].Update.ExpressionAttributeValues[":statusCreatedAt"],
+    "PARTIALLY_APPROVED#2026-12-16T05:00:00.000Z#request-1",
+  );
+});
+
+test("cancelling an unstarted delivery allocation releases reserved inventory atomically", async () => {
+  const task = {
+    taskId: "delivery-2",
+    taskType: "DONATION_DELIVERY",
+    relatedRecordId: "request-2",
+    centreId: "centre-1",
+    quantity: 4,
+    status: "OPEN",
+    statusCreatedAt: "OPEN#2026-12-16T05:00:00.000Z#delivery-2",
+    createdAt: "2026-12-16T05:00:00.000Z",
+  };
+  const request = {
+    requestId: "request-2",
+    itemCategory: "JACKET",
+    assignedCentreId: "centre-1",
+    requestedQty: 4,
+    approvedQty: 4,
+    deliveredQty: 0,
+    status: "APPROVED",
+    statusCreatedAt: "APPROVED#2026-12-16T05:00:00.000Z#request-2",
+    createdAt: "2026-12-16T05:00:00.000Z",
+  };
+  const client = createMockClient((command, call) => {
+    if (command instanceof GetCommand) return { Item: call === 1 || call === 4 ? task : request };
+    if (command instanceof TransactWriteCommand) return {};
+    throw new Error(`Unexpected command: ${command.constructor.name}`);
+  });
+  const db = createDb(client);
+
+  await db.requests.cancelDeliveryAllocation({
+    taskId: task.taskId,
+    actor: { actorUserId: "centre-1", actorRole: "CENTRE" },
+  });
+
+  const transaction = client.calls[2].input.TransactItems;
+  assert.equal(transaction.length, 4);
+  assert.match(transaction[1].Update.UpdateExpression, /#reservedQty = #reservedQty - :quantity/);
+  assert.match(transaction[1].Update.UpdateExpression, /#freeQty = #freeQty \+ :quantity/);
+  assert.equal(transaction[2].Update.ExpressionAttributeValues[":approvedQty"], 0);
+  assert.equal(transaction[2].Update.ExpressionAttributeValues[":status"], "UNDER_REVIEW");
+});
+
+test("donation quantity, shelter quantity, inventory delta, and task transition are validated before writes", async () => {
+  const client = createMockClient(() => {
+    throw new Error("Invalid input must not write to DynamoDB");
+  });
+  const db = createDb(client);
+
+  await assert.rejects(db.donations.createDonation({
+    donorUserId: "donor-1",
+    itemCategory: "BLANKET",
+    quantity: 0,
+    condition: "GOOD",
+    preferredCentreId: "centre-1",
+    pickupAddress: "Bengaluru",
+  }, { actorUserId: "donor-1", actorRole: "DONOR" }), ValidationError);
+
+  await assert.rejects(db.requests.createRequest({
+    shelterUserId: "shelter-1",
+    shelterName: "Warm Home",
+    itemCategory: "BLANKET",
+    requestedQty: 0,
+    deliveryAddress: "Bengaluru",
+  }, { actorUserId: "shelter-1", actorRole: "CENTRE" }), ValidationError);
+
+  await assert.rejects(db.inventory.adjustAvailableQuantity({
+    centreId: "centre-1",
+    itemCategory: "BLANKET",
+    delta: 0,
+    actor: { actorUserId: "centre-manager", actorRole: "CENTRE" },
+  }), ValidationError);
+
+  await assert.rejects(db.tasks.updateStatus({
+    taskId: "task-1",
+    expectedStatus: "OPEN",
+    status: "COMPLETED",
+    actor: { actorUserId: "volunteer-1", actorRole: "VOLUNTEER" },
+  }), ValidationError);
+  assert.equal(client.calls.length, 0);
+});
+
+test("donation input uses canonical categories and conditions and requires an active preferred centre", async () => {
+  const activeCentre = { centreId: "centre-1", status: "ACTIVE" };
+  const client = createMockClient((command) => {
+    if (command instanceof GetCommand) return { Item: activeCentre };
+    if (command instanceof TransactWriteCommand) return {};
+    throw new Error(`Unexpected command: ${command.constructor.name}`);
+  });
+  const db = createDb(client);
+
+  const donation = await db.donations.createDonation({
+    donationId: "donation-1",
+    donorUserId: "donor-1",
+    itemCategory: "Blankets",
+    quantity: 2,
+    condition: "Gently used",
+    preferredCentreId: "centre-1",
+    pickupAddress: "Bengaluru",
+  }, { actorUserId: "donor-1", actorRole: "DONOR" });
+
+  assert.equal(donation.itemCategory, "BLANKET");
+  assert.equal(donation.condition, "GOOD");
+  const transaction = client.calls[1].input.TransactItems;
+  assert.equal(transaction.length, 3);
+  assert.equal(transaction[0].ConditionCheck.ExpressionAttributeValues[":active"], "ACTIVE");
+  assert.equal(transaction[1].Put.Item.itemCategory, "BLANKET");
+
+  const inactiveClient = createMockClient((command) => {
+    if (command instanceof GetCommand) return { Item: { centreId: "centre-1", status: "INACTIVE" } };
+    throw new Error("Inactive centre must not receive a donation write");
+  });
+  const inactiveDb = createDb(inactiveClient);
+  await assert.rejects(inactiveDb.donations.createDonation({
+    donorUserId: "donor-1",
+    itemCategory: "BLANKETS",
+    quantity: 2,
+    condition: "NEW",
+    preferredCentreId: "centre-1",
+    pickupAddress: "Bengaluru",
+  }, { actorUserId: "donor-1", actorRole: "DONOR" }), ValidationError);
+  assert.equal(inactiveClient.calls.length, 1);
+});
