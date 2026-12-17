@@ -1,6 +1,6 @@
 import { ArrowUpRight, Snowflake } from 'lucide-react'
 
-export default function SiteFooter({ navigate }) {
+export default function SiteFooter({ navigate }: { navigate: (path: string) => void }) {
   return (
     <footer className="site-footer">
       <div className="footer-main">
@@ -13,8 +13,8 @@ export default function SiteFooter({ navigate }) {
         </div>
         <div className="footer-links">
           <span>Explore</span>
-          <button type="button" onClick={() => navigate('/register')}>Give warmth</button>
-          <button type="button" onClick={() => navigate('/preview/VOLUNTEER')}>Volunteer</button>
+          <button type="button" onClick={() => navigate('/signup')}>Join as a volunteer</button>
+          <button type="button" onClick={() => navigate('/needs')}>Shelter needs</button>
           <button type="button" onClick={() => navigate('/login')}>Sign in</button>
         </div>
         <div className="footer-links footer-contact">

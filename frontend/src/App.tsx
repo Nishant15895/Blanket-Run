@@ -1,76 +1,104 @@
-import { useEffect, useState } from 'react'
+import { useEffect, type ReactNode } from 'react'
 import { ArrowLeft, ShieldAlert, Snowflake } from 'lucide-react'
-import Home from './pages/Home'
-import Dashboard from './pages/Dashboard'
-import { ApprovalPage, LoginPage, RegisterPage } from './pages/AccessPages'
+import { APP_PAGES, homePathFor } from './auth/permissions'
+import { AuthProvider } from './context/AuthProvider'
+import { ThemeProvider } from './context/ThemeProvider'
+import { ToastProvider } from './context/ToastProvider'
+import { useAuth } from './context/auth'
+import { navigate, useLocation } from './router'
+import type { Role } from './types'
+import AppShell from './components/layout/AppShell'
 import SiteNav from './components/layout/SiteNav'
 import SiteFooter from './components/layout/SiteFooter'
-import { AppProvider } from './context/AuthContext'
-import { useApp } from './context/useApp'
-import { authApi } from './services/api'
+import { LoadingState } from './components/common/States'
+import Home from './pages/Home'
+import { LoginPage, SignupPage } from './pages/AuthPages'
+import DashboardPage from './pages/DashboardPage'
+import ShelterNeedsPage from './pages/ShelterNeedsPage'
+import PickupBoardPage from './pages/PickupBoardPage'
+import MyRoutePage from './pages/MyRoutePage'
+import AdminPage from './pages/AdminPage'
 import './App.css'
+import './app-pages.css'
 
-function readLocation() {
-  const raw = window.location.hash.slice(1) || '/'
-  const anchorIndex = raw.indexOf('#')
-  const path = (anchorIndex >= 0 ? raw.slice(0, anchorIndex) : raw) || '/'
-  const anchor = anchorIndex >= 0 ? raw.slice(anchorIndex + 1) : ''
-  const parts = path.split('/').filter(Boolean)
-  return { path, anchor, parts }
+const PAGE_COMPONENTS: Record<string, () => ReactNode> = {
+  '/dashboard': DashboardPage,
+  '/needs': ShelterNeedsPage,
+  '/board': PickupBoardPage,
+  '/route': MyRoutePage,
+  '/admin': AdminPage,
 }
 
-function RouteContent({ navigate }) {
-  const { authenticatedUser, setAuthenticatedUser } = useApp()
-  const [location, setLocation] = useState(readLocation)
+function Redirect({ to }: { to: string }) {
+  useEffect(() => navigate(to, { replace: true }), [to])
+  return null
+}
+
+/**
+ * Route guard. While the session loads it shows a spinner. Signed out, it sends you to /login.
+ * Signed in with the wrong role, it explains instead of rendering the page.
+ */
+function RequireRole({ roles, children }: { roles: Role[]; children: ReactNode }) {
+  const { user, loading } = useAuth()
+  if (loading) return <div className="app-layout"><LoadingState label="Checking your session…" /></div>
+  if (!user) return <Redirect to="/login" />
+  if (!roles.includes(user.role)) {
+    return (
+      <AppShell>
+        <div className="state-panel state-error">
+          <span className="state-icon"><ShieldAlert size={24} /></span>
+          <strong>This page isn’t part of your role.</strong>
+          <p>Use the menu above to open the pages you can use.</p>
+          <button className="btn btn-primary" type="button" onClick={() => navigate(homePathFor(user.role))}>Take me to my home page</button>
+        </div>
+      </AppShell>
+    )
+  }
+  return <>{children}</>
+}
+
+function NotFound() {
+  return (
+    <main className="not-found">
+      <span className="brand-mark"><Snowflake size={20} /></span>
+      <h1>That page isn’t here.</h1>
+      <p>Let’s get you back to warmth.</p>
+      <button className="button button-primary" type="button" onClick={() => navigate('/')}><ArrowLeft size={15} /> Back home</button>
+    </main>
+  )
+}
+
+function Routes() {
+  const { path, anchor } = useLocation()
+  const { user, loading } = useAuth()
 
   useEffect(() => {
-    const update = () => setLocation(readLocation())
-    window.addEventListener('hashchange', update)
-    return () => window.removeEventListener('hashchange', update)
-  }, [])
+    if (anchor) window.requestAnimationFrame(() => document.getElementById(anchor)?.scrollIntoView({ behavior: 'smooth' }))
+    else window.scrollTo({ top: 0 })
+  }, [path, anchor])
 
-  useEffect(() => {
-    if (location.anchor) {
-      window.requestAnimationFrame(() => document.getElementById(location.anchor)?.scrollIntoView({ behavior: 'smooth' }))
-    } else {
-      window.scrollTo({ top: 0, behavior: 'auto' })
-    }
-  }, [location])
+  if (path === '/') return <><SiteNav navigate={navigate} /><Home navigate={navigate} /><SiteFooter navigate={navigate} /></>
 
-  const [page, idOrRole, section] = location.parts
-  if (!page) return <><SiteNav navigate={navigate} route={location.path} /><Home navigate={navigate} /><SiteFooter navigate={navigate} /></>
-  if (page === 'login') return <LoginPage navigate={navigate} />
-  if (page === 'register') return <RegisterPage navigate={navigate} />
-  if (page === 'approval') return <ApprovalPage navigate={navigate} id={idOrRole} />
-  if (page === 'preview') {
-    const validRoles = ['ADMIN', 'DONOR', 'VOLUNTEER', 'CENTRE']
-    if (validRoles.includes(idOrRole)) return <Dashboard key={`${idOrRole}-${section || 'overview'}`} navigate={navigate} role={idOrRole} section={section || 'overview'} />
+  if (path === '/login' || path === '/signup') {
+    if (loading) return null
+    if (user) return <Redirect to={homePathFor(user.role)} />
+    return path === '/login' ? <LoginPage /> : <SignupPage />
   }
-  if (page === 'dashboard') {
-    if (authenticatedUser?.status === 'ACTIVE' && authenticatedUser.role === idOrRole) {
-      return <Dashboard key={`${idOrRole}-${section || 'overview'}`} navigate={navigate} role={idOrRole} section={section || 'overview'} preview={false} onLogout={async () => {
-        try {
-          await authApi.logout()
-          setAuthenticatedUser(null)
-          navigate('/login')
-        } catch (error) {
-          window.alert(`Could not end the server session: ${error.message}`)
-        }
-      }} />
-    }
-    return <main className="route-blocked"><span className="blocked-icon"><ShieldAlert size={25} /></span><span className="eyebrow">AUTHENTICATION REQUIRED</span><h1>This dashboard is protected.</h1><p>Role access must be verified by the Blanket Run backend. Use an interactive preview to explore the interface; preview access is not real authorization.</p><div><button className="button button-primary" type="button" onClick={() => navigate('/login')}>Go to login</button><button className="button button-secondary" type="button" onClick={() => navigate('/preview/ADMIN')}>Explore admin preview</button></div></main>
-  }
-  return <main className="not-found"><span className="brand-mark"><Snowflake size={20} /></span><h1>That page isn’t here.</h1><p>Let’s get you back to warmth.</p><button className="button button-primary" type="button" onClick={() => navigate('/')}><ArrowLeft size={15} /> Back home</button></main>
+
+  const page = APP_PAGES.find((entry) => entry.path === path)
+  const Page = PAGE_COMPONENTS[path]
+  if (!page || !Page) return <NotFound />
+  return <RequireRole roles={page.roles}><AppShell><Page /></AppShell></RequireRole>
 }
 
-function App() {
-  const [, setRoute] = useState(readLocation().path)
-  function navigate(path) {
-    window.location.hash = path
-    setRoute(path.split('#')[0])
-  }
-
-  return <AppProvider><RouteContent navigate={navigate} /></AppProvider>
+export default function App() {
+  return (
+    <ThemeProvider>
+      <AuthProvider>
+        <ToastProvider>
+          <Routes />
+        </ToastProvider>
+      </AuthProvider>
+    </ThemeProvider>
+  )
 }
-
-export default App

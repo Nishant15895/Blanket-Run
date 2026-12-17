@@ -2,13 +2,28 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#172f49" />
-    <meta name="description" content="Blanket Run connects winter donors, volunteers, collection centres and local organisations." />
-    <title>Blanket Run — Warmth in motion</title>
+    <meta name="color-scheme" content="light dark" />
+    <meta name="description" content="Blanket Run turns donated blankets and jackets into deliveries: see stock at collection points, what shelters need, and which pickups volunteers have claimed." />
+    <title>Blanket Run · Warmth in motion</title>
+    <script>
+      // Apply the saved or system theme before first paint, to avoid a flash of the wrong theme.
+      // Keep the key in sync with src/context/ThemeProvider.tsx.
+      (function () {
+        var theme = null
+        try { theme = localStorage.getItem('blanket-run-theme') } catch (e) { /* storage blocked */ }
+        if (theme !== 'light' && theme !== 'dark') {
+          theme = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+        }
+        document.documentElement.dataset.theme = theme
+        document.documentElement.style.colorScheme = theme
+      })()
+    </script>
   </head>
   <body>
     <div id="root"></div>
-    <script type="module" src="/src/main.jsx"></script>
+    <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

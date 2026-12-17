@@ -1,13 +1,67 @@
+/* Theme tokens. Everything themeable reads these variables; [data-theme='dark'] swaps them.
+   data-theme is set before first paint by the inline script in index.html, then by ThemeProvider. */
+:root {
+  --bg: #f7f8f7;
+  --surface: #ffffff;
+  --surface-2: #f1f4f2;
+  --border: #dfe5e2;
+  --text: #20354a;
+  --text-muted: #5b6b78;
+  --heading: #172f49;
+  --primary: #172f49;
+  --primary-hover: #254664;
+  --on-primary: #ffffff;
+  --accent: #b06d3d;
+  --focus: #4f86a0;
+  --success: #2f6b47;
+  --success-bg: #e4f1e8;
+  --warning: #8a5a26;
+  --warning-bg: #fcefdc;
+  --danger: #9a3b2c;
+  --danger-bg: #fbe8e4;
+  --info: #2f5d77;
+  --info-bg: #e5eff5;
+  --violet: #5f4b86;
+  --violet-bg: #eee9f7;
+  --shadow: 0 10px 30px rgba(27, 44, 58, .08);
+}
+
+[data-theme='dark'] {
+  --bg: #0f1a24;
+  --surface: #16232f;
+  --surface-2: #1d2c39;
+  --border: #2c3d4c;
+  --text: #dbe5ec;
+  --text-muted: #9fb0bd;
+  --heading: #eef4f8;
+  --primary: #cfe1ee;
+  --primary-hover: #e6f0f7;
+  --on-primary: #0f1a24;
+  --accent: #e2a878;
+  --focus: #8cc0da;
+  --success: #93d6ac;
+  --success-bg: #173326;
+  --warning: #f2c48c;
+  --warning-bg: #3a2a14;
+  --danger: #f5a99b;
+  --danger-bg: #3e1d18;
+  --info: #a5cfe6;
+  --info-bg: #15303f;
+  --violet: #c9baf0;
+  --violet-bg: #2a2340;
+  --shadow: 0 10px 30px rgba(0, 0, 0, .35);
+}
+
 html {
   min-width: 320px;
   scroll-behavior: smooth;
-  background: #fbfaf7;
+  background: var(--bg);
   font-family: Inter, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  color: #20354a;
+  color: var(--text);
 }
 
 body {
@@ -16,11 +70,15 @@ body {
   margin: 0;
 }
 
-button:focus-visible, a:focus-visible {
-  outline: 2px solid #6f9bad;
-  outline-offset: 3px;
+button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 2px;
 }
 
 #root {
   min-height: 100vh;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }
