@@ -1,0 +1,14 @@
+{
+  // Amplify (amplifygen3) app config. The React app lives in frontend/: set the app's
+  // Root directory to "frontend" (console, or `aws amplifygen3 app edit --root-dir frontend`).
+  // Env vars (VITE_*) are set in the console/CLI, not in this file.
+  "name": "blanket-run",
+  "deploy": {
+    "install": "npm ci",
+    "build": "npm run build",
+    "output_directory": "dist"
+  },
+  // Serve index.html for unknown extension-less paths (client-side routes). No "/*" route:
+  // that would also answer JS/CSS requests with HTML and blank the app.
+  "spa_fallback": "/index.html"
+}
