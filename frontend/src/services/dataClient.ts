@@ -217,11 +217,11 @@ const models: { [K in ModelName]: ModelApi<K> } = {
   CollectionPoint: makeModel('CollectionPoint', {
     idPrefix: 'p',
     create(me, input) {
-      requireRole(me, 'COORDINATOR')
+      requireRole(me, 'CENTRE')
       return { name: requireText(input.name, 'name'), address: requireText(input.address, 'address'), lat: input.lat, lng: input.lng }
     },
     update(me, existing, patch) {
-      requireRole(me, 'COORDINATOR')
+      requireRole(me, 'CENTRE')
       const next = { ...existing, ...pick(patch, ['name', 'address', 'lat', 'lng']) }
       return { ...next, name: requireText(next.name, 'name'), address: requireText(next.address, 'address') }
     },
@@ -230,13 +230,13 @@ const models: { [K in ModelName]: ModelApi<K> } = {
   Bundle: makeModel('Bundle', {
     idPrefix: 'b',
     create(me, input, db) {
-      requireRole(me, 'COORDINATOR')
+      requireRole(me, 'CENTRE')
       const fields = { pointId: input.pointId, itemType: input.itemType, size: input.size, qty: input.qty, targetShelterId: input.targetShelterId }
       validateBundle(fields, db)
       return { ...fields, status: 'AVAILABLE' as const, claimedBy: null, version: 1 }
     },
     update(me, existing, patch, db) {
-      requireRole(me, 'COORDINATOR')
+      requireRole(me, 'CENTRE')
       if (existing.status !== 'AVAILABLE') throw new AppError('CONFLICT', 'This bundle has already been claimed, so it can’t be edited.')
       const next = { ...existing, ...pick(patch, ['pointId', 'itemType', 'size', 'qty', 'targetShelterId']) }
       validateBundle(next, db)
@@ -247,11 +247,11 @@ const models: { [K in ModelName]: ModelApi<K> } = {
   Shelter: makeModel('Shelter', {
     idPrefix: 's',
     create(me, input) {
-      requireRole(me, 'COORDINATOR')
+      requireRole(me, 'CENTRE')
       return { name: requireText(input.name, 'name'), address: requireText(input.address, 'address'), lat: input.lat, lng: input.lng }
     },
     update(me, existing, patch) {
-      requireRole(me, 'COORDINATOR')
+      requireRole(me, 'CENTRE')
       return { ...existing, ...pick(patch, ['name', 'address', 'lat', 'lng']) }
     },
   }),
@@ -259,13 +259,13 @@ const models: { [K in ModelName]: ModelApi<K> } = {
   Need: makeModel('Need', {
     idPrefix: 'n',
     create(me, input, db) {
-      if (me.role !== 'SHELTER_STAFF' || me.shelterId !== input.shelterId) throw new AppError('FORBIDDEN', 'You can only edit your own shelter’s needs.')
+      if (me.role !== 'CENTRE' || me.centreId !== input.shelterId) throw new AppError('FORBIDDEN', 'You can only edit your own shelter’s needs.')
       if (findNeed(db, input.shelterId, input.itemType)) throw new AppError('CONFLICT', 'This shelter already lists that item.')
       requireQty(input.qtyNeeded, 'Quantity needed', 0)
       return { shelterId: input.shelterId, itemType: input.itemType, qtyNeeded: input.qtyNeeded, qtyPledged: 0, version: 1 }
     },
     update(me, existing, patch) {
-      if (me.role !== 'SHELTER_STAFF' || me.shelterId !== existing.shelterId) throw new AppError('FORBIDDEN', 'You can only edit your own shelter’s needs.')
+      if (me.role !== 'CENTRE' || me.centreId !== existing.shelterId) throw new AppError('FORBIDDEN', 'You can only edit your own shelter’s needs.')
       // Only qtyNeeded is editable. qtyPledged changes only through claims and deliveries.
       const qtyNeeded = patch.qtyNeeded ?? existing.qtyNeeded
       requireQty(qtyNeeded, 'Quantity needed', 0)
