@@ -46,6 +46,7 @@ function createAuthRoutes(context) {
           password: body.password,
           fullName: body.fullName || body.name,
           phone: body.phone,
+          address: body.address,
           requestedRole: body.requestedRole || body.role,
           organisationName: body.organisationName || body.organisation,
         });
