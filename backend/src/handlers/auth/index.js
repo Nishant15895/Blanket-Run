@@ -13,7 +13,7 @@ const { normalizeEmail } = require("../../database/shared");
 function createAuthRoutes(context) {
   const { database, cognito, environment, verifyToken = verifyCognitoJwt } = context;
   const jwtOptions = {
-    region: environment.AWS_REGION || "ap-south-1",
+    region: environment.AWS_REGION || "ap-southeast-2",
     userPoolId: environment.COGNITO_USER_POOL_ID,
     clientId: environment.COGNITO_CLIENT_ID,
   };
