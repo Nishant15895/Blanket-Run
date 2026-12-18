@@ -8,7 +8,7 @@ const {
   CognitoIdentityProviderClient,
 } = require("@aws-sdk/client-cognito-identity-provider");
 
-const region = process.env.AWS_REGION || "ap-south-1";
+const region = process.env.AWS_REGION || "ap-southeast-2";
 
 const dynamoDBClient = new DynamoDBClient({ region });
 

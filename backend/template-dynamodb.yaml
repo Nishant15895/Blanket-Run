@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Blanket Run DynamoDB tables and indexes. On-demand capacity; tables are retained when the stack is removed.
+Description: Blanket Run DynamoDB tables and indexes. On-demand capacity; tables are retained when the stack is removed. IAM is managed separately by the project owner.
 
 Parameters:
   EnablePointInTimeRecovery:
@@ -321,41 +321,6 @@ Resources:
         - Key: Project
           Value: BlanketRun
 
-  BlanketRunDynamoDbAccessPolicy:
-    Type: AWS::IAM::ManagedPolicy
-    Properties:
-      ManagedPolicyName: BlanketRunDynamoDbAccess
-      Description: Data access for the Blanket Run API Lambda execution role.
-      PolicyDocument:
-        Version: '2012-10-17'
-        Statement:
-          - Effect: Allow
-            Action:
-              - dynamodb:BatchGetItem
-              - dynamodb:BatchWriteItem
-              - dynamodb:DeleteItem
-              - dynamodb:GetItem
-              - dynamodb:PutItem
-              - dynamodb:Query
-              - dynamodb:TransactGetItems
-              - dynamodb:TransactWriteItems
-              - dynamodb:UpdateItem
-            Resource:
-              - !GetAtt UsersTable.Arn
-              - !Sub '${UsersTable.Arn}/index/*'
-              - !GetAtt CentresTable.Arn
-              - !Sub '${CentresTable.Arn}/index/*'
-              - !GetAtt DonationsTable.Arn
-              - !Sub '${DonationsTable.Arn}/index/*'
-              - !GetAtt InventoryTable.Arn
-              - !Sub '${InventoryTable.Arn}/index/*'
-              - !GetAtt ShelterRequestsTable.Arn
-              - !Sub '${ShelterRequestsTable.Arn}/index/*'
-              - !GetAtt TasksTable.Arn
-              - !Sub '${TasksTable.Arn}/index/*'
-              - !GetAtt ActivityLogsTable.Arn
-              - !Sub '${ActivityLogsTable.Arn}/index/*'
-
 Outputs:
   UsersTableName:
     Value: !Ref UsersTable
@@ -371,5 +336,3 @@ Outputs:
     Value: !Ref TasksTable
   ActivityLogsTableName:
     Value: !Ref ActivityLogsTable
-  DynamoDbAccessPolicyArn:
-    Value: !Ref BlanketRunDynamoDbAccessPolicy
