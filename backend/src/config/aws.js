@@ -1,5 +1,5 @@
 
-require("dotenv").config();
+require("dotenv").config({ quiet: true });
 
 const { DynamoDBClient } = require("@aws-sdk/client-dynamodb");
 const { DynamoDBDocumentClient } = require("@aws-sdk/lib-dynamodb");
@@ -8,7 +8,7 @@ const {
   CognitoIdentityProviderClient,
 } = require("@aws-sdk/client-cognito-identity-provider");
 
-const region = process.env.AWS_REGION || "ap-south-1";
+const region = process.env.AWS_REGION || "ap-southeast-2";
 
 const dynamoDBClient = new DynamoDBClient({ region });
 
@@ -24,3 +24,6 @@ module.exports = {
   s3Client,
   cognitoClient,
 };
+
+
+
