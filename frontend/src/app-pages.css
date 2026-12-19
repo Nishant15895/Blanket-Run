@@ -57,7 +57,7 @@
 
 /* ── Status badges (reused StatusBadge component) ───────────────────────── */
 .status-badge { display: inline-flex; align-items: center; flex: 0 0 auto; padding: 5px 10px; border-radius: 999px; background: var(--surface-2); color: var(--text-muted); font-size: 12px; font-weight: 800; letter-spacing: .04em; text-transform: uppercase; white-space: nowrap; }
-.status-available { background: var(--success-bg); color: var(--success); }
+.status-available, .status-open { background: var(--success-bg); color: var(--success); }
 .status-claimed { background: var(--violet-bg); color: var(--violet); }
 .status-picked_up { background: var(--warning-bg); color: var(--warning); }
 .status-delivered { background: var(--info-bg); color: var(--info); }
@@ -130,11 +130,20 @@
 .tabs button.active { border-bottom-color: var(--primary); color: var(--text); }
 .tabs button span { display: inline-grid; place-items: center; min-width: 24px; height: 24px; padding: 0 6px; border-radius: 999px; background: var(--surface-2); font-size: 13px; }
 
-.bundle-card { border-left-width: 5px; }
+.bundle-card { min-width: 0; align-self: stretch; border-left-width: 5px; }
+.bundle-card .card-header > div { min-width: 0; }
+.bundle-card .status-badge { max-width: 100%; text-align: center; white-space: normal; }
 .status-border-available { border-left-color: var(--success); }
 .status-border-claimed { border-left-color: var(--violet); }
 .status-border-picked_up { border-left-color: var(--warning); }
 .status-border-delivered { border-left-color: var(--info); }
+.task-location-list { display: flex; flex-direction: column; gap: 12px; margin: 0; padding: 0; list-style: none; }
+.task-location-list li { display: flex; align-items: flex-start; gap: 10px; min-width: 0; }
+.task-location-list li > svg { flex: 0 0 auto; margin-top: 3px; color: var(--text-muted); }
+.task-location-list li > span { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.task-location-list strong { color: var(--text); font-size: 14px; }
+.task-location-list small { color: var(--text-muted); font-size: 14px; overflow-wrap: anywhere; }
+.task-location-empty { min-width: 0; overflow-wrap: anywhere; }
 .route-line, .route-steps { display: flex; flex-direction: column; gap: 12px; margin: 0; padding: 0; list-style: none; }
 .route-line li, .route-steps li { display: flex; align-items: flex-start; gap: 12px; }
 .route-line li > svg { flex: 0 0 auto; margin-top: 3px; color: var(--text-muted); }
@@ -148,10 +157,17 @@
 .centre-arrival-notifications { display: flex; flex-direction: column; gap: 10px; }
 .centre-arrival-notifications h3, .centre-pickup-heading { display: flex; align-items: center; gap: 8px; color: var(--heading); font-size: 17px; }
 .centre-pickup-heading { justify-content: space-between; margin: 18px 0 12px; }
-.centre-pickup-task { align-self: stretch; }
+.centre-pickup-task { min-width: 0; align-self: stretch; }
+.centre-pickup-task p { overflow-wrap: anywhere; }
+.centre-pickup-task .card-header > div { min-width: 0; }
+.centre-pickup-task .status-badge { max-width: 100%; text-align: center; white-space: normal; }
+.centre-pickup-address { align-items: flex-start; overflow-wrap: anywhere; }
+.centre-pickup-address svg { flex: 0 0 auto; margin-top: 3px; }
 .centre-pickup-field { display: flex; flex-direction: column; gap: 6px; color: var(--text); font-size: 14px; font-weight: 650; }
 .centre-pickup-field input, .centre-pickup-field textarea { width: 100%; box-sizing: border-box; padding: 10px 12px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-2); color: var(--text); font: inherit; }
 .centre-pickup-field textarea { min-height: 76px; resize: vertical; }
+.centre-pickup-actions { align-items: stretch; margin-top: auto; }
+.centre-pickup-actions .btn { flex: 1 1 180px; }
 .centre-receipt-history { display: flex; flex-direction: column; gap: 8px; }
 .centre-receipt-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); }
 .centre-receipt-row > div { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
@@ -235,4 +251,7 @@
   .form-row label:first-child { grid-column: span 2; }
   .live-controls { width: 100%; justify-content: space-between; }
   .card { padding: 16px; }
+  .bundle-card .card-header, .centre-pickup-task .card-header { flex-direction: column; }
+  .bundle-card .status-badge, .centre-pickup-task .status-badge { align-self: flex-start; }
+  .centre-pickup-actions .btn { flex-basis: 100%; }
 }

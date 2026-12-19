@@ -107,21 +107,23 @@ function createTasksRepository(dependencies) {
   async function listDetailedByStatus({ status, limit, nextKey, taskType }) {
     const page = await listByStatus({ status, limit, nextKey });
     const hydrated = await hydrateTaskPage(page);
-    if (!taskType) return hydrated;
+    const items = hydrated.items.filter((task) => task.status === status);
+    if (!taskType) return { ...hydrated, items };
     requireEnum(taskType, "taskType", ["DONATION_PICKUP", "DONATION_DELIVERY"]);
     return {
       ...hydrated,
-      items: hydrated.items.filter((task) => task.taskType === taskType),
+      items: items.filter((task) => task.taskType === taskType),
     };
   }
 
   async function listByVolunteer({ volunteerUserId, status, limit, nextKey }) {
+    const assignedVolunteerId = requireString(volunteerUserId, "volunteerUserId");
     const params = {
       TableName: tableName,
       IndexName: "volunteer-status-created-index",
       KeyConditionExpression: "#volunteerUserId = :volunteerUserId",
       ExpressionAttributeNames: { "#volunteerUserId": "volunteerUserId" },
-      ExpressionAttributeValues: { ":volunteerUserId": requireString(volunteerUserId, "volunteerUserId") },
+      ExpressionAttributeValues: { ":volunteerUserId": assignedVolunteerId },
       ScanIndexForward: false,
     };
     if (status !== undefined) {
@@ -130,18 +132,26 @@ function createTasksRepository(dependencies) {
       params.ExpressionAttributeNames["#statusCreatedAt"] = "statusCreatedAt";
       params.ExpressionAttributeValues[":statusPrefix"] = `${status}#`;
     }
-    return hydrateTaskPage(await queryPage(client, params, { limit, nextKey }));
+    const hydrated = await hydrateTaskPage(await queryPage(client, params, { limit, nextKey }));
+    return {
+      ...hydrated,
+      items: hydrated.items.filter((task) => (
+        task.volunteerUserId === assignedVolunteerId
+        && (status === undefined || task.status === status)
+      )),
+    };
   }
 
   async function listByCentreStatus({ centreId, status, limit, nextKey, taskType }) {
     requireEnum(status, "status", TASK_STATUSES);
+    const assignedCentreId = requireString(centreId, "centreId");
     const params = {
       TableName: tableName,
       IndexName: "centre-status-created-index",
       KeyConditionExpression: "#centreId = :centreId AND begins_with(#statusCreatedAt, :statusPrefix)",
       ExpressionAttributeNames: { "#centreId": "centreId", "#statusCreatedAt": "statusCreatedAt" },
       ExpressionAttributeValues: {
-        ":centreId": requireString(centreId, "centreId"),
+        ":centreId": assignedCentreId,
         ":statusPrefix": `${status}#`,
       },
       ScanIndexForward: false,
@@ -152,7 +162,15 @@ function createTasksRepository(dependencies) {
       params.ExpressionAttributeNames["#taskType"] = "taskType";
       params.ExpressionAttributeValues[":taskType"] = taskType;
     }
-    return hydrateTaskPage(await queryPage(client, params, { limit, nextKey }));
+    const hydrated = await hydrateTaskPage(await queryPage(client, params, { limit, nextKey }));
+    return {
+      ...hydrated,
+      items: hydrated.items.filter((task) => (
+        task.centreId === assignedCentreId
+        && task.status === status
+        && (taskType === undefined || task.taskType === taskType)
+      )),
+    };
   }
 
   async function findDonationPickupTask({ centreId, donationId, statuses }) {
@@ -418,6 +436,7 @@ function createTasksRepository(dependencies) {
     if (!actor || actor.actorRole !== "CENTRE") {
       throw new ValidationError("Only a centre manager can confirm donation receipt");
     }
+    const centreUserId = requireString(actor.actorUserId, "actor.actorUserId");
     const assignedCentreId = requireString(centreId, "centreId");
     const task = await getTask(taskId);
     if (!task || task.centreId !== assignedCentreId) throw new NotFoundError("Pickup task not found");
@@ -481,7 +500,7 @@ function createTasksRepository(dependencies) {
             ":centreId": assignedCentreId,
             ":nextTaskKey": compositeStatusKey("COMPLETED", task.createdAt, task.taskId),
             ":expectedTaskKey": task.statusCreatedAt,
-            ":centreUserId": actor.actorUserId,
+            ":centreUserId": centreUserId,
             ":updatedAt": updatedAt,
           },
         },
@@ -512,9 +531,32 @@ function createTasksRepository(dependencies) {
         ConditionCheck: {
           TableName: tables.centres,
           Key: { centreId: assignedCentreId },
-          ConditionExpression: "#status = :active",
-          ExpressionAttributeNames: { "#status": "status" },
-          ExpressionAttributeValues: { ":active": "ACTIVE" },
+          ConditionExpression: "#status = :active AND (attribute_not_exists(#managerUserId) OR #managerUserId = :centreUserId)",
+          ExpressionAttributeNames: {
+            "#status": "status",
+            "#managerUserId": "managerUserId",
+          },
+          ExpressionAttributeValues: {
+            ":active": "ACTIVE",
+            ":centreUserId": centreUserId,
+          },
+        },
+      },
+      {
+        ConditionCheck: {
+          TableName: tables.users,
+          Key: { userId: centreUserId },
+          ConditionExpression: "#accountStatus = :active AND #approvedRole = :centre AND #centreId = :centreId",
+          ExpressionAttributeNames: {
+            "#accountStatus": "accountStatus",
+            "#approvedRole": "approvedRole",
+            "#centreId": "centreId",
+          },
+          ExpressionAttributeValues: {
+            ":active": "ACTIVE",
+            ":centre": "CENTRE",
+            ":centreId": assignedCentreId,
+          },
         },
       },
     ];
@@ -523,15 +565,24 @@ function createTasksRepository(dependencies) {
         Update: {
           TableName: tables.inventory,
           Key: { centreId: assignedCentreId, itemCategory: donation.itemCategory },
-          UpdateExpression: "SET #availableQty = #availableQty + :quantity, #freeQty = #freeQty + :quantity, #updatedAt = :updatedAt",
-          ConditionExpression: "attribute_exists(#centreId) AND attribute_exists(#freeQty)",
+          UpdateExpression: "SET #inventoryScope = if_not_exists(#inventoryScope, :inventoryScope), #centreCategoryKey = if_not_exists(#centreCategoryKey, :centreCategoryKey), #availableQty = if_not_exists(#availableQty, :zero) + :quantity, #reservedQty = if_not_exists(#reservedQty, :zero), #freeQty = if_not_exists(#freeQty, :zero) + :quantity, #updatedAt = :updatedAt",
+          ConditionExpression: "attribute_not_exists(#centreId) OR (attribute_exists(#availableQty) AND attribute_exists(#reservedQty) AND attribute_exists(#freeQty))",
           ExpressionAttributeNames: {
             "#centreId": "centreId",
+            "#inventoryScope": "inventoryScope",
+            "#centreCategoryKey": "centreCategoryKey",
             "#availableQty": "availableQty",
+            "#reservedQty": "reservedQty",
             "#freeQty": "freeQty",
             "#updatedAt": "updatedAt",
           },
-          ExpressionAttributeValues: { ":quantity": receivedQty, ":updatedAt": updatedAt },
+          ExpressionAttributeValues: {
+            ":inventoryScope": "ALL",
+            ":centreCategoryKey": `${assignedCentreId}#${donation.itemCategory}`,
+            ":zero": 0,
+            ":quantity": receivedQty,
+            ":updatedAt": updatedAt,
+          },
         },
       });
     }

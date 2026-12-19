@@ -76,6 +76,70 @@ test("queryAll follows every LastEvaluatedKey page", async () => {
   assert.deepEqual(client.calls[1].input.ExclusiveStartKey, key);
 });
 
+test("task lists ignore stale status-index entries and continue pagination", async () => {
+  const taskById = {
+    claimed: { taskId: "claimed", status: "CLAIMED" },
+    open: { taskId: "open", status: "OPEN" },
+  };
+  const staleCursor = { taskId: "claimed" };
+  let taskQueryCount = 0;
+  const client = createMockClient((command) => {
+    if (command instanceof QueryCommand) {
+      taskQueryCount += 1;
+      if (taskQueryCount === 1) {
+        return { Items: [{ taskId: "claimed" }], LastEvaluatedKey: staleCursor };
+      }
+      return { Items: [{ taskId: "open" }] };
+    }
+    if (command instanceof GetCommand) return { Item: taskById[command.input.Key.taskId] };
+    throw new Error(`Unexpected command: ${command.constructor.name}`);
+  });
+  const db = createDb(client);
+
+  const stalePage = await db.tasks.listDetailedByStatus({ status: "OPEN", limit: 1 });
+  const validPage = await db.tasks.listDetailedByStatus({
+    status: "OPEN",
+    limit: 1,
+    nextKey: stalePage.nextKey,
+  });
+
+  assert.deepEqual(stalePage.items, []);
+  assert.deepEqual(stalePage.nextKey, staleCursor);
+  assert.deepEqual(validPage.items, [taskById.open]);
+});
+
+test("volunteer task lists do not repeat a task from a stale prior status index", async () => {
+  const currentTask = {
+    taskId: "pickup-1",
+    status: "PICKED_UP",
+    volunteerUserId: "volunteer-1",
+  };
+  const client = createMockClient((command) => {
+    if (command instanceof QueryCommand) {
+      const statusPrefix = command.input.ExpressionAttributeValues[":statusPrefix"];
+      if (statusPrefix === "CLAIMED#" || statusPrefix === "PICKED_UP#") {
+        return { Items: [{ taskId: currentTask.taskId }] };
+      }
+      return { Items: [] };
+    }
+    if (command instanceof GetCommand) return { Item: currentTask };
+    throw new Error(`Unexpected command: ${command.constructor.name}`);
+  });
+  const db = createDb(client);
+
+  const claimed = await db.tasks.listByVolunteer({
+    volunteerUserId: "volunteer-1",
+    status: "CLAIMED",
+  });
+  const pickedUp = await db.tasks.listByVolunteer({
+    volunteerUserId: "volunteer-1",
+    status: "PICKED_UP",
+  });
+
+  assert.deepEqual(claimed.items, []);
+  assert.deepEqual(pickedUp.items, [currentTask]);
+});
+
 test("centre owner profile creates an inactive centre and associates it atomically", async () => {
   const owner = {
     userId: "centre-owner-1",
@@ -730,14 +794,76 @@ test("centre receipt confirmation atomically completes task, receives donation a
 
   const items = client.calls.find((command) => command instanceof TransactWriteCommand)
     .input.TransactItems;
-  assert.equal(items.length, 6);
+  assert.equal(items.length, 7);
   assert.equal(items[0].Update.ExpressionAttributeValues[":completed"], "COMPLETED");
   assert.equal(items[0].Update.ExpressionAttributeValues[":centreUserId"], "centre-manager");
   assert.match(items[0].Update.UpdateExpression, /#receivedAt = :updatedAt/);
   assert.equal(items[1].Update.ExpressionAttributeValues[":received"], "RECEIVED");
   assert.equal(items[1].Update.ExpressionAttributeValues[":actualReceivedQty"], 2);
   assert.equal(items[2].ConditionCheck.TableName, "Centres");
-  assert.equal(items[3].Update.TableName, "Inventory");
+  assert.equal(items[2].ConditionCheck.ExpressionAttributeValues[":centreUserId"], "centre-manager");
+  assert.equal(items[3].ConditionCheck.TableName, "Users");
+  assert.equal(items[3].ConditionCheck.ExpressionAttributeValues[":centreId"], "centre-1");
+  assert.equal(items[4].Update.TableName, "Inventory");
+  assert.deepEqual(items[4].Update.Key, { centreId: "centre-1", itemCategory: "BLANKET" });
+  assert.equal(items[4].Update.ExpressionAttributeValues[":quantity"], 2);
+  assert.equal(items[4].Update.ExpressionAttributeValues[":inventoryScope"], "ALL");
+  assert.equal(items[4].Update.ExpressionAttributeValues[":centreCategoryKey"], "centre-1#BLANKET");
+});
+
+test("centre receipt initializes missing inventory without weakening atomic authorization checks", async () => {
+  const task = {
+    taskId: "task-1",
+    taskType: "DONATION_PICKUP",
+    relatedRecordId: "donation-1",
+    centreId: "centre-1",
+    volunteerUserId: "volunteer-1",
+    status: "AWAITING_CENTRE_CONFIRMATION",
+    statusCreatedAt: "AWAITING_CENTRE_CONFIRMATION#2026-12-16T05:00:00.000Z#task-1",
+    createdAt: "2026-12-16T05:00:00.000Z",
+  };
+  const donation = {
+    donationId: "donation-1",
+    itemCategory: "BLANKET",
+    quantity: 2,
+    preferredCentreId: "centre-1",
+    status: "PICKED_UP",
+    statusCreatedAt: "PICKED_UP#2026-12-16T05:00:00.000Z#donation-1",
+    createdAt: "2026-12-16T05:00:00.000Z",
+  };
+  const client = createMockClient((command) => {
+    if (command instanceof GetCommand) {
+      return { Item: command.input.Key.taskId ? task : donation };
+    }
+    if (command instanceof TransactWriteCommand) return {};
+    throw new Error(`Unexpected command: ${command.constructor.name}`);
+  });
+  const db = createDb(client);
+
+  await db.tasks.confirmDonationReceipt({
+    taskId: task.taskId,
+    centreId: "centre-1",
+    actualReceivedQty: donation.quantity,
+    actor: { actorUserId: "centre-manager", actorRole: "CENTRE" },
+  });
+
+  const items = client.calls.find((command) => command instanceof TransactWriteCommand)
+    .input.TransactItems;
+  const centreCheck = items.find((item) => item.ConditionCheck?.TableName === "Centres").ConditionCheck;
+  const userCheck = items.find((item) => item.ConditionCheck?.TableName === "Users").ConditionCheck;
+  const inventoryUpdate = items.find((item) => item.Update?.TableName === "Inventory").Update;
+
+  assert.match(centreCheck.ConditionExpression, /#managerUserId = :centreUserId/);
+  assert.equal(centreCheck.ExpressionAttributeValues[":centreUserId"], "centre-manager");
+  assert.match(userCheck.ConditionExpression, /#centreId = :centreId/);
+  assert.equal(userCheck.ExpressionAttributeValues[":centreId"], "centre-1");
+  assert.deepEqual(inventoryUpdate.Key, { centreId: "centre-1", itemCategory: "BLANKET" });
+  assert.match(inventoryUpdate.UpdateExpression, /if_not_exists\(#availableQty, :zero\)/);
+  assert.match(inventoryUpdate.UpdateExpression, /if_not_exists\(#freeQty, :zero\)/);
+  assert.match(inventoryUpdate.ConditionExpression, /attribute_not_exists\(#centreId\)/);
+  assert.match(inventoryUpdate.ConditionExpression, /attribute_exists\(#availableQty\)/);
+  assert.match(inventoryUpdate.ConditionExpression, /attribute_exists\(#reservedQty\)/);
+  assert.match(inventoryUpdate.ConditionExpression, /attribute_exists\(#freeQty\)/);
 });
 
 test("centre discrepancy remains unresolved and duplicate reports conflict", async () => {

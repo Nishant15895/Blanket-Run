@@ -533,6 +533,7 @@ export interface AdminCentre {
 
 export interface CentreAddress {
   line1: string
+  line2?: string
   city: string
   region: string
   postalCode: string

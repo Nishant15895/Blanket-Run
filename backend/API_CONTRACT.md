@@ -84,7 +84,7 @@ Collection-centre workflows require an ACTIVE `CENTRE` user with `centreId` assi
 | `POST /centre/donations/{donationId}/pickup-task` | Assigned centre | Make an already APPROVED donation available for pickup. Creates the OPEN task and moves the donation to `PICKUP_ASSIGNED` atomically. |
 | `GET /centre/pickup-tasks?status=AWAITING_CENTRE_CONFIRMATION` | Assigned centre | List delivered donation pickups awaiting the manager's confirmation, with donation and volunteer details. `status=COMPLETED` returns recent confirmed pickups. |
 | `GET /centre/notifications` | Assigned centre | Read persisted in-app activity notifications for donations picked up and on the way to this centre. |
-| `POST /centre/pickup-tasks/{taskId}/confirm-receipt` | Assigned centre | Confirm receipt with `{ "actualReceivedQty": 3 }`. Updates task, donation and inventory atomically; the quantity must match the donation. |
+| `POST /centre/pickup-tasks/{taskId}/confirm-receipt` | Assigned centre | Confirm receipt with `{ "actualReceivedQty": 3 }`. Updates task, donation and inventory atomically; creates the existing centre/category inventory item if absent, and requires the quantity to match the donation. |
 | `POST /centre/pickup-tasks/{taskId}/report-discrepancy` | Assigned centre | Record `{ "actualReceivedQty": 2, "description": "One item was missing" }` for administrator review without completing the task. |
 | `POST /centre/donations/{donationId}/receive` | Assigned centre | Legacy receipt path. New pickup tasks are routed through the coordinated task/donation/inventory confirmation; a picked-up but not-yet-delivered task cannot be received. |
 | `GET /centre/inventory` | Assigned centre | List the centre's inventory. |

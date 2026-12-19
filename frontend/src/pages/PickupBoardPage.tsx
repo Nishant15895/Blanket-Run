@@ -35,6 +35,7 @@ interface TaskListResponse {
     items?: VolunteerTask[]
     nextCursor?: string | null
   }
+  message?: string
 }
 
 const TABS = [
@@ -47,21 +48,74 @@ type TabKey = typeof TABS[number]['key']
 
 async function fetchTasks(tab: TabKey) {
   const selected = TABS.find(item => item.key === tab)!
-  const result = await apiRequest<TaskListResponse>(selected.endpoint)
-  return result.data?.items ?? []
+  const tasks: VolunteerTask[] = []
+  const seenCursors = new Set<string>()
+  let cursor: string | undefined
+
+  do {
+    const cursorQuery = cursor ? `?cursor=${encodeURIComponent(cursor)}` : ''
+    const result = await apiRequest<TaskListResponse>(`${selected.endpoint}${cursorQuery}`)
+    if (!result.data || !Array.isArray(result.data.items)) {
+      throw new Error(result.message || 'The task list response was invalid.')
+    }
+
+    tasks.push(...result.data.items)
+    cursor = result.data.nextCursor ?? undefined
+    if (cursor && seenCursors.has(cursor)) {
+      throw new Error('The task list returned a repeated pagination cursor.')
+    }
+    if (cursor) seenCursors.add(cursor)
+  } while (cursor)
+
+  return [...new Map(tasks.map((task) => [task.taskId, task])).values()]
 }
 
-function locationText(locations?: Record<string, unknown>) {
-  if (!locations) return 'Location details unavailable'
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
 
-  return Object.entries(locations)
-    .map(([key, value]) => {
-      const formatted = typeof value === 'object' && value !== null
-        ? JSON.stringify(value)
-        : String(value)
-      return `${key}: ${formatted}`
+function locationLabel(value: string) {
+  return value
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\b\w/g, (letter) => letter.toUpperCase())
+}
+
+function locationValueText(value: unknown): string {
+  if (typeof value === 'string') return value.trim()
+  if (typeof value === 'number') return String(value)
+  if (Array.isArray(value)) {
+    return value.map(locationValueText).filter(Boolean).join(', ')
+  }
+  if (!isRecord(value)) return ''
+
+  const addressLines = ['line1', 'line2']
+    .map((field) => value[field])
+    .filter((field): field is string => typeof field === 'string' && field.trim() !== '')
+  const locality = ['city', 'region', 'postalCode', 'country']
+    .map((field) => value[field])
+    .filter((field): field is string => typeof field === 'string' && field.trim() !== '')
+  if (addressLines.length || locality.length) {
+    return [...addressLines, locality.join(', ')].filter(Boolean).join(', ')
+  }
+
+  return Object.entries(value)
+    .map(([key, nestedValue]) => {
+      const text = locationValueText(nestedValue)
+      return text ? `${locationLabel(key)}: ${text}` : ''
     })
+    .filter(Boolean)
     .join(' · ')
+}
+
+function taskLocations(locations?: Record<string, unknown>) {
+  if (!locations) return []
+  return Object.entries(locations)
+    .map(([key, value]) => ({
+      label: locationLabel(key),
+      address: locationValueText(value),
+    }))
+    .filter((location) => location.address)
 }
 
 function taskLabel(type: TaskType) {
@@ -225,7 +279,9 @@ export default function PickupBoardPage() {
         </section>
       ) : (
         <div className="card-grid">
-          {tasks.map(task => (
+          {tasks.map(task => {
+            const locations = taskLocations(task.locations)
+            return (
             <article className="card bundle-card" key={task.taskId}>
               <header className="card-header">
                 <div>
@@ -247,10 +303,23 @@ export default function PickupBoardPage() {
                 <strong>Related record:</strong> {task.relatedRecordId}
               </p>
 
-              <div className="route-line">
-                <MapPin size={18} />
-                <span>{locationText(task.locations)}</span>
-              </div>
+              {locations.length > 0 ? (
+                <ul className="task-location-list">
+                  {locations.map((location) => (
+                    <li key={location.label}>
+                      <MapPin size={18} aria-hidden="true" />
+                      <span>
+                        <strong>{location.label}</strong>
+                        <small>{location.address}</small>
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="muted task-location-empty">
+                  <MapPin size={18} aria-hidden="true" /> Location details unavailable
+                </p>
+              )}
 
               {tab === 'available' && task.status === 'OPEN' && (
                 <button
@@ -325,7 +394,8 @@ export default function PickupBoardPage() {
                 </p>
               )}
             </article>
-          ))}
+            )
+          })}
         </div>
       )}
     </>

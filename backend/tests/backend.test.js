@@ -537,6 +537,12 @@ test("admin approval creates one pickup task that volunteers claim and complete 
       approvedRole: "VOLUNTEER",
       accountStatus: "ACTIVE",
     },
+    "volunteer-2": {
+      userId: "volunteer-2",
+      email: "volunteer2@example.org",
+      approvedRole: "VOLUNTEER",
+      accountStatus: "ACTIVE",
+    },
   };
   const donations = {
     "donation-1": {
@@ -633,6 +639,9 @@ test("admin approval creates one pickup task that volunteers claim and complete 
       },
       async claimTask({ taskId, volunteerUserId }) {
         const task = tasks.find((item) => item.taskId === taskId);
+        if (!task || task.status !== "OPEN" || task.volunteerUserId) {
+          throw new HttpError(409, "Task is no longer available");
+        }
         task.status = "CLAIMED";
         task.volunteerUserId = volunteerUserId;
         return { ...task };
@@ -675,6 +684,7 @@ test("admin approval creates one pickup task that volunteers claim and complete 
     "admin-token": "admin-1",
     "donor-token": "donor-1",
     "volunteer-token": "volunteer-1",
+    "other-volunteer-token": "volunteer-2",
   };
   const handler = createHandler({
     aws: {},
@@ -771,12 +781,29 @@ test("admin approval creates one pickup task that volunteers claim and complete 
     "volunteer-token"
   );
   assert.equal(claim.statusCode, 200);
+  const availableAfterClaim = await request(
+    "GET",
+    "/volunteer/tasks/available",
+    "volunteer-token"
+  );
+  const availableTaskIds = JSON.parse(availableAfterClaim.body).data.items
+    .map((task) => task.taskId);
+  assert.equal(availableTaskIds.includes(pickupTaskId), false);
+  assert.deepEqual(availableTaskIds, ["pickup-donation-approved-before-deploy"]);
   const assigned = await request(
     "GET",
     "/volunteer/tasks/assigned",
     "volunteer-token"
   );
-  assert.equal(JSON.parse(assigned.body).data.items[0].status, "CLAIMED");
+  const myTasks = JSON.parse(assigned.body).data.items;
+  assert.equal(myTasks.filter((task) => task.taskId === pickupTaskId).length, 1);
+  assert.equal(myTasks[0].status, "CLAIMED");
+  const otherVolunteerClaim = await request(
+    "POST",
+    `/volunteer/tasks/${pickupTaskId}/claim`,
+    "other-volunteer-token"
+  );
+  assert.equal(otherVolunteerClaim.statusCode, 409);
 
   const startPickup = await request(
     "PATCH",

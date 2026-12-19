@@ -85,6 +85,7 @@ export interface User {
   phone?: string
   address?: string | {
     line1?: string
+    line2?: string
     city?: string
     region?: string
     postalCode?: string

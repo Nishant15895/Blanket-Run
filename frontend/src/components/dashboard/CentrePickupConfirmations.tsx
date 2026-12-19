@@ -20,6 +20,7 @@ function addressText(address: DonationPickupAddress | undefined) {
   if (!address || typeof address !== 'object') return 'Pickup address unavailable'
   return [
     address.line1,
+    address.line2,
     address.city,
     address.region,
     address.postalCode,
@@ -229,7 +230,7 @@ export default function CentrePickupConfirmations() {
                     <strong>Volunteer:</strong> {volunteer?.fullName ?? 'Volunteer details unavailable'}
                     {volunteer?.phone ? ` · ${volunteer.phone}` : ''}
                   </p>
-                  <p className="muted">
+                  <p className="muted centre-pickup-address">
                     <MapPin size={16} /> {addressText(donation?.pickupAddress)}
                   </p>
                   {donation?.condition && <p><strong>Condition:</strong> {donation.condition}</p>}
@@ -279,7 +280,7 @@ export default function CentrePickupConfirmations() {
                       />
                     </label>
                   )}
-                  <div className="button-row">
+                  <div className="button-row centre-pickup-actions">
                     <button
                       className="btn btn-primary"
                       type="button"
