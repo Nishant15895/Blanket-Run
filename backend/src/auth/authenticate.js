@@ -42,7 +42,7 @@ function gatewayClaims(event, options) {
 function createAuthenticator({ users, environment = process.env, verifyToken = verifyCognitoJwt }) {
   return async function authenticate(event) {
     const jwtOptions = {
-      region: environment.AWS_REGION || "ap-south-1",
+      region: environment.AWS_REGION || "ap-southeast-2",
       userPoolId: environment.COGNITO_USER_POOL_ID,
       clientId: environment.COGNITO_CLIENT_ID,
     };
