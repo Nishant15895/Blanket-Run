@@ -47,6 +47,31 @@ function createDonationsRepository(dependencies) {
     return getByKey(client, tableName, { donationId: requireString(donationId, "donationId") });
   }
 
+  function validateDonationChanges(changes) {
+    if (!changes || typeof changes !== "object" || Array.isArray(changes)) {
+      throw new ValidationError("changes must be an object");
+    }
+
+    const validated = {};
+    for (const [field, value] of Object.entries(changes)) {
+      if (!["description", "condition", "preferredCentreId", "pickupAddress", "photoUrls"].includes(field)) {
+        throw new ValidationError(`Unsupported donation field: ${field}`);
+      }
+      if (field === "description") {
+        validated[field] = requireString(value, field, { maxLength: 2000 });
+      } else if (field === "condition") {
+        validated[field] = normalizeCondition(value);
+      } else if (field === "preferredCentreId") {
+        validated[field] = requireString(value, field);
+      } else if (field === "pickupAddress") {
+        validated[field] = validateAddress(value, field);
+      } else {
+        validated[field] = validatePhotoKeys(value);
+      }
+    }
+    return validated;
+  }
+
   async function createDonation(input, actor) {
     const donationId = requireString(input.donationId || id(), "donationId");
     const donorUserId = requireString(input.donorUserId, "donorUserId");
@@ -159,19 +184,25 @@ function createDonationsRepository(dependencies) {
     );
   }
 
-  async function assignPickupTask({ donationId, centreId, taskInput, actor }) {
-    const current = await getDonation(donationId);
-    if (!current) throw new NotFoundError("Donation not found");
-    if (current.status !== "APPROVED") {
-      throw new ConflictError("Only approved donations can be assigned for pickup");
-    }
-
-    const assignedCentreId = requireString(centreId, "centreId");
-    if (current.preferredCentreId !== assignedCentreId) {
+  async function createPickupTask({
+    current,
+    centreId,
+    taskInput,
+    actor,
+    expectedStatus,
+    changes = {},
+  }) {
+    const validatedChanges = validateDonationChanges(changes);
+    const donation = { ...current, ...validatedChanges };
+    const assignedCentreId = requireString(centreId || donation.preferredCentreId, "centreId");
+    if (donation.preferredCentreId !== assignedCentreId) {
       throw new ValidationError("MVP pickup assignment must use the donor's preferred centre");
     }
     if (!taskInput || !taskInput.locations || typeof taskInput.locations !== "object" || Array.isArray(taskInput.locations)) {
       throw new ValidationError("taskInput.locations must be a structured object");
+    }
+    if (current.status !== expectedStatus) {
+      throw new ConflictError("Donation status changed; reload before assigning pickup");
     }
 
     const createdAt = isoTimestamp(now);
@@ -184,12 +215,11 @@ function createDonationsRepository(dependencies) {
       status: "OPEN",
       statusCreatedAt: compositeStatusKey("OPEN", createdAt, taskId),
       locations: taskInput.locations,
-      quantity: current.quantity,
+      quantity: donation.quantity,
       createdAt,
       updatedAt: createdAt,
     };
-    const nextStatus = "PICKUP_ASSIGNED";
-    const donationActivity = makeActivityLog({
+    const assignmentActivity = makeActivityLog({
       ...actor,
       eventType: "DONATION_PICKUP_ASSIGNED",
       targetType: "DONATION",
@@ -197,6 +227,19 @@ function createDonationsRepository(dependencies) {
       summary: "Pickup task assigned to a collection centre",
       details: { centreId: assignedCentreId, taskId },
     }, dependencies);
+    const activities = expectedStatus === "PENDING"
+      ? [
+          makeActivityLog({
+            ...actor,
+            eventType: "DONATION_APPROVED",
+            targetType: "DONATION",
+            targetId: current.donationId,
+            summary: "Donation approved",
+            details: { taskId },
+          }, dependencies),
+          assignmentActivity,
+        ]
+      : [assignmentActivity];
     const taskActivity = makeActivityLog({
       ...actor,
       eventType: "TASK_CREATED",
@@ -206,27 +249,39 @@ function createDonationsRepository(dependencies) {
       details: { donationId: current.donationId, centreId: assignedCentreId },
     }, dependencies);
 
-    await sendTransactionOrConflict(client, [
+    const updateNames = {
+      "#status": "status",
+      "#preferredCentreId": "preferredCentreId",
+      "#statusCreatedAt": "statusCreatedAt",
+      "#updatedAt": "updatedAt",
+      "#donationId": "donationId",
+    };
+    const updateValues = {
+      ":status": "PICKUP_ASSIGNED",
+      ":statusCreatedAt": compositeStatusKey("PICKUP_ASSIGNED", current.createdAt, current.donationId),
+      ":updatedAt": createdAt,
+      ":expectedStatus": expectedStatus,
+      ":expectedPreferredCentreId": current.preferredCentreId,
+      ":expectedStatusCreatedAt": current.statusCreatedAt,
+    };
+    let updateExpression = "SET #status = :status, #statusCreatedAt = :statusCreatedAt, #updatedAt = :updatedAt";
+    for (const [field, value] of Object.entries(validatedChanges)) {
+      const nameKey = `#${field}`;
+      const valueKey = `:${field}`;
+      updateNames[nameKey] = field;
+      updateValues[valueKey] = value;
+      updateExpression += `, ${nameKey} = ${valueKey}`;
+    }
+
+    const transaction = [
       {
         Update: {
           TableName: tableName,
           Key: { donationId: current.donationId },
-          UpdateExpression: "SET #status = :status, #statusCreatedAt = :statusCreatedAt, #updatedAt = :updatedAt",
-          ConditionExpression: "#status = :expectedStatus AND #preferredCentreId = :centreId AND #statusCreatedAt = :expectedStatusCreatedAt",
-          ExpressionAttributeNames: {
-            "#status": "status",
-            "#preferredCentreId": "preferredCentreId",
-            "#statusCreatedAt": "statusCreatedAt",
-            "#updatedAt": "updatedAt",
-          },
-          ExpressionAttributeValues: {
-            ":status": nextStatus,
-            ":statusCreatedAt": compositeStatusKey(nextStatus, current.createdAt, current.donationId),
-            ":updatedAt": createdAt,
-            ":expectedStatus": "APPROVED",
-            ":centreId": assignedCentreId,
-            ":expectedStatusCreatedAt": current.statusCreatedAt,
-          },
+          UpdateExpression: updateExpression,
+          ConditionExpression: "#status = :expectedStatus AND #preferredCentreId = :expectedPreferredCentreId AND #statusCreatedAt = :expectedStatusCreatedAt AND attribute_exists(#donationId)",
+          ExpressionAttributeNames: updateNames,
+          ExpressionAttributeValues: updateValues,
         },
       },
       {
@@ -246,11 +301,71 @@ function createDonationsRepository(dependencies) {
           ExpressionAttributeNames: { "#taskId": "taskId" },
         },
       },
-      activityPut(tables.activityLogs, donationActivity),
+      ...activities.map((activity) => activityPut(tables.activityLogs, activity)),
       activityPut(tables.activityLogs, taskActivity),
-    ], "Donation or centre changed before pickup assignment");
+    ];
+    await sendTransactionOrConflict(
+      client,
+      transaction,
+      "Donation or centre changed before pickup assignment"
+    );
 
     return { donation: await getDonation(current.donationId), task };
+  }
+
+  async function assignPickupTask({ donationId, centreId, taskInput, actor }) {
+    const current = await getDonation(donationId);
+    if (!current) throw new NotFoundError("Donation not found");
+    if (current.status !== "APPROVED") {
+      throw new ConflictError("Only approved donations can be assigned for pickup");
+    }
+    return createPickupTask({
+      current,
+      centreId,
+      taskInput,
+      actor,
+      expectedStatus: "APPROVED",
+    });
+  }
+
+  async function approveAndAssignPickupTask({ donationId, actor, changes = {} }) {
+    const current = await getDonation(donationId);
+    if (!current) throw new NotFoundError("Donation not found");
+    if (current.status !== "PENDING") {
+      throw new ConflictError("Only pending donations can be approved");
+    }
+    const updatedDonation = {
+      ...current,
+      ...validateDonationChanges(changes),
+    };
+    if (
+      !DONATION_TRANSITIONS.PENDING.includes("APPROVED")
+      || !DONATION_TRANSITIONS.APPROVED.includes("PICKUP_ASSIGNED")
+    ) {
+      throw new ValidationError("Donation approval cannot create a pickup task from the current status rules");
+    }
+
+    const centreId = requireString(updatedDonation.preferredCentreId, "preferredCentreId");
+    const centre = await getByKey(client, tables.centres, {
+      centreId,
+    });
+    if (!centre || centre.status !== "ACTIVE") {
+      throw new ConflictError("The donation's preferred centre is no longer active");
+    }
+
+    return createPickupTask({
+      current,
+      centreId,
+      taskInput: {
+        locations: {
+          pickup: updatedDonation.pickupAddress,
+          dropoff: centre.address || centre.centreId,
+        },
+      },
+      actor,
+      expectedStatus: "PENDING",
+      changes,
+    });
   }
 
   async function updateStatus({ donationId, expectedStatus, status, changes = {}, actor }) {
@@ -284,26 +399,11 @@ function createDonationsRepository(dependencies) {
       ":expectedStatusCreatedAt": current.statusCreatedAt,
     };
     let updateExpression = "SET #status = :status, #statusCreatedAt = :statusCreatedAt, #updatedAt = :updatedAt";
-    for (const [field, value] of Object.entries(changes)) {
-      if (!["description", "condition", "preferredCentreId", "pickupAddress", "photoUrls"].includes(field)) {
-        throw new ValidationError(`Unsupported donation field: ${field}`);
-      }
+    for (const [field, value] of Object.entries(validateDonationChanges(changes))) {
       const nameKey = `#${field}`;
       const valueKey = `:${field}`;
       names[nameKey] = field;
-      let validatedValue = value;
-      if (field === "description") {
-        validatedValue = requireString(value, field, { maxLength: 2000 });
-      } else if (field === "condition") {
-        validatedValue = normalizeCondition(value);
-      } else if (field === "preferredCentreId") {
-        validatedValue = requireString(value, field);
-      } else if (field === "pickupAddress") {
-        validatedValue = validateAddress(value, field);
-      } else if (field === "photoUrls") {
-        validatedValue = validatePhotoKeys(value);
-      }
-      values[valueKey] = validatedValue;
+      values[valueKey] = value;
       updateExpression += `, ${nameKey} = ${valueKey}`;
     }
 
@@ -417,6 +517,7 @@ function createDonationsRepository(dependencies) {
     createDonation,
     getDonation,
     assignPickupTask,
+    approveAndAssignPickupTask,
     listByCentreStatus,
     listByDonor,
     listByStatus,

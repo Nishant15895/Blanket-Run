@@ -279,6 +279,33 @@ export function listAdminDonations(): Promise<AdminDonation[]> {
   return listAllPages<AdminDonation>('/admin/donations')
 }
 
+export interface AdminPickupTaskAssignment {
+  donation: AdminDonation
+  task: {
+    taskId: string
+    status: 'OPEN'
+  }
+}
+
+export async function assignAdminDonationPickupTask(
+  donationId: string,
+  locations: Record<string, unknown>
+): Promise<AdminPickupTaskAssignment> {
+  const result = await apiRequest<ApiResponse<AdminPickupTaskAssignment>>(
+    `/admin/donations/${encodeURIComponent(donationId)}/pickup-task`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ locations }),
+    }
+  )
+
+  if (!result.data) {
+    throw new Error(result.message || 'The pickup task was not created.')
+  }
+
+  return result.data
+}
+
 export async function updateAdminDonationStatus(
   donationId: string,
   status: 'APPROVED' | 'REJECTED'

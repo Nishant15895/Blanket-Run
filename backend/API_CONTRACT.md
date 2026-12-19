@@ -58,8 +58,8 @@ On AWS Lambda, session cookies are emitted with `SameSite=None; Secure; HttpOnly
 | `PATCH /admin/users/{userId}/reactivate` | Reactivate a suspended account. |
 | `GET /admin/volunteers?status=ACTIVE` | List volunteers by account status. |
 | `GET /admin/donations?status=PENDING` | View donations; omitting status queries each donation status partition. |
-| `PATCH /admin/donations/{donationId}/status` | Approve/reject an eligible donation; optional `changes` may contain validated editable fields. |
-| `POST /admin/donations/{donationId}/pickup-task` | Assign an approved donation to pickup. Optional `centreId`, `locations`. |
+| `PATCH /admin/donations/{donationId}/status` | Reject an eligible donation, or approve a PENDING donation by atomically creating an OPEN pickup task and moving it to `PICKUP_ASSIGNED`; optional `changes` may contain validated editable fields. Repeated approval after task creation returns the current donation without creating another task. |
+| `POST /admin/donations/{donationId}/pickup-task` | Make an already APPROVED donation available for pickup. Creates the OPEN task and moves the donation to `PICKUP_ASSIGNED` atomically; optional `centreId`, `locations`. |
 | `POST /admin/tasks/{taskId}/cancel` | Cancel an unstarted pickup or delivery task with coordinated record updates. |
 | `GET /admin/centres?status=ACTIVE` | List collection centres. |
 | `POST /admin/centres` | Create an administrator-managed centre. |
@@ -79,7 +79,7 @@ Collection-centre workflows require an ACTIVE `CENTRE` user with `centreId` assi
 | `GET /centre/profile` | ACTIVE CENTRE user | Return the centre assigned to the caller, or `null` if no profile has been created. |
 | `POST /centre/profile` | ACTIVE CENTRE user without a centre assignment | Submit one physical centre profile using `name`, structured `address`, `contact` string/map, and optional `latitude`/`longitude`. The authenticated user is recorded as `managerUserId` and linked through `Users.centreId`. New profiles have `INACTIVE` status and must be activated by an administrator before centre operations or donor listing. |
 | `GET /centre/donations?status=PICKUP_ASSIGNED` | Assigned centre | List donations for the centre and requested status. |
-| `POST /centre/donations/{donationId}/pickup-task` | Assigned centre | Assign a pickup task for an approved donation. |
+| `POST /centre/donations/{donationId}/pickup-task` | Assigned centre | Make an already APPROVED donation available for pickup. Creates the OPEN task and moves the donation to `PICKUP_ASSIGNED` atomically. |
 | `POST /centre/donations/{donationId}/receive` | Assigned centre | Confirm receipt with `{ "actualReceivedQty": 3 }`. |
 | `GET /centre/inventory` | Assigned centre | List the centre's inventory. |
 | `POST /centre/inventory` | Assigned centre | Create an inventory item. |
@@ -107,7 +107,7 @@ Collection-centre workflows require an ACTIVE `CENTRE` user with `centreId` assi
 
 The frontend API client sends `credentials: 'include'` and consumes the standard `data` response envelope. The API base URL is defined in `frontend/src/services/api.ts`; deployment and API configuration are not changed by frontend integrations.
 
-The admin dashboard reads statistics from `GET /admin/dashboard`. Admin account-management pages use the cursor-paginated `GET /admin/users` response and filter by the returned role; donor history uses `GET /admin/donations`, and collection-centre location records use `GET /admin/centres`. Dedicated Donation Management uses `GET /admin/donations` and updates pending submissions through `PATCH /admin/donations/{donationId}/status` with `APPROVED` or `REJECTED`; the backend enforces the donation transition rules. Admin Centre Needs uses `GET /admin/requests?status=SUBMITTED`. Centre request pages use `GET /centre/requests?status=SUBMITTED` for assigned centres and `/requests` for an unassigned centre organization; request submissions use `POST /requests`.
+The admin dashboard reads statistics from `GET /admin/dashboard`. Admin account-management pages use the cursor-paginated `GET /admin/users` response and filter by the returned role; donor history uses `GET /admin/donations`, and collection-centre location records use `GET /admin/centres`. Dedicated Donation Management uses `GET /admin/donations`, `GET /admin/users?role=DONOR`, and `GET /admin/centres`; approving pending donations through `PATCH /admin/donations/{donationId}/status` creates an OPEN pickup task atomically, while already-approved donations can be recovered through the existing `POST /admin/donations/{donationId}/pickup-task` route. The volunteer Pickup Board uses `GET /volunteer/tasks/available`, `/assigned`, and `/history`, `POST /volunteer/tasks/{taskId}/claim`, and `PATCH /volunteer/tasks/{taskId}/status`; the legacy `/route` frontend path redirects to the Pickup Board. Admin Centre Needs uses `GET /admin/requests?status=SUBMITTED`. Centre request pages use `GET /centre/requests?status=SUBMITTED` for assigned centres and `/requests` for an unassigned centre organization; request submissions use `POST /requests`.
 
 These frontend integrations do not establish that a deployed API is reachable or that production data matches the contract. No production API calls, AWS changes, or deployments are performed as part of this documentation.
 

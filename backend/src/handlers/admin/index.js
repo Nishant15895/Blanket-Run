@@ -263,6 +263,25 @@ function createAdminRoutes({ database }) {
       run: async ({ body, params, identity }) => {
         const donation = await database.donations.getDonation(params.donationId);
         if (!donation) throw new HttpError(404, "Donation not found");
+        if (body.status === "APPROVED") {
+          if (["PICKUP_ASSIGNED", "PICKED_UP", "RECEIVED"].includes(donation.status)) {
+            return {
+              data: donation,
+              message: "Donation is already approved and its pickup task has been created",
+            };
+          }
+          if (donation.status === "PENDING") {
+            const result = await database.donations.approveAndAssignPickupTask({
+              donationId: donation.donationId,
+              actor: actorFrom(identity),
+              changes: body.changes || {},
+            });
+            return {
+              data: result.donation,
+              message: "Donation approved and pickup task created",
+            };
+          }
+        }
         return {
           data: await database.donations.updateStatus({
             donationId: donation.donationId,

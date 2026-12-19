@@ -3,7 +3,6 @@
   HeartHandshake,
   LayoutDashboard,
   Package,
-  Route,
   Users,
   Warehouse,
   type LucideIcon,
@@ -28,7 +27,6 @@ export const APP_PAGES: AppPage[] = [
   { path: '/needs', label: 'Centre Needs', icon: HeartHandshake, roles: ['CENTRE'] },
   { path: '/centre/profile', label: 'Centre Profile', icon: Warehouse, roles: ['CENTRE'] },
   { path: '/board', label: 'Pickup Board', icon: ClipboardList, roles: ['VOLUNTEER', 'CENTRE'] },
-  { path: '/route', label: 'My Route', icon: Route, roles: ['VOLUNTEER'] },
 ]
 
 export function pagesFor(role: Role): AppPage[] {
