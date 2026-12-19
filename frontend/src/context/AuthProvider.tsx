@@ -33,6 +33,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       await authClient.confirmSignUp(email, code)
     },
 
+    async refreshUser() {
+      const refreshed = await authClient.getCurrentUser()
+      if (!refreshed) {
+        throw new Error('Your centre profile was saved, but your session could not be refreshed.')
+      }
+      setUser(refreshed)
+      return refreshed
+    },
+
     async signOut() {
       await authClient.signOut()
       setUser(null)

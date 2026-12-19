@@ -24,6 +24,7 @@ export const APP_PAGES: AppPage[] = [
   { path: '/admin/needs', label: 'Centre Needs', icon: ClipboardList, roles: ['ADMIN'] },
   { path: '/dashboard', label: 'Dashboard', icon: LayoutDashboard, roles: ['DONOR'] },
   { path: '/needs', label: 'Centre Needs', icon: HeartHandshake, roles: ['CENTRE'] },
+  { path: '/centre/profile', label: 'Centre Profile', icon: Warehouse, roles: ['CENTRE'] },
   { path: '/board', label: 'Pickup Board', icon: ClipboardList, roles: ['VOLUNTEER', 'CENTRE'] },
   { path: '/route', label: 'My Route', icon: Route, roles: ['VOLUNTEER'] },
 ]

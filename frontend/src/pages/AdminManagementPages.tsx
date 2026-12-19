@@ -8,6 +8,7 @@ import {
   listUsers,
   reactivateVolunteer,
   suspendVolunteer,
+  updateCentreStatus,
   type AdminCentre,
   type AdminDonation,
 } from '../services/authClient'
@@ -76,6 +77,7 @@ function AdminUserManagementPage({ role }: { role: ManagedRole }) {
   const [details, setDetails] = useState<Record<string, User>>({})
   const [detailsLoadingId, setDetailsLoadingId] = useState<string | null>(null)
   const [busyId, setBusyId] = useState<string | null>(null)
+  const [centreBusyId, setCentreBusyId] = useState<string | null>(null)
   const [donations, setDonations] = useState<AdminDonation[] | null>(null)
   const [donationsLoadingId, setDonationsLoadingId] = useState<string | null>(null)
   const [donationsError, setDonationsError] = useState('')
@@ -206,6 +208,36 @@ function AdminUserManagementPage({ role }: { role: ManagedRole }) {
       toast.show('error', friendlyMessage(actionError))
     } finally {
       setBusyId(null)
+    }
+  }
+
+  async function updateLocationStatus(centre: AdminCentre) {
+    const nextStatus = centre.status === 'ACTIVE' ? 'INACTIVE' : 'ACTIVE'
+    if (nextStatus === 'INACTIVE' && !window.confirm(
+      `Deactivate ${centre.name}? It will no longer appear in the donor centre list.`
+    )) {
+      return
+    }
+
+    setCentreBusyId(centre.id)
+    try {
+      const updated = await updateCentreStatus(centre.id, nextStatus)
+      setData((current) => current && ({
+        ...current,
+        centres: current.centres.map((location) =>
+          location.id === updated.id ? updated : location
+        ),
+      }))
+      toast.show(
+        'success',
+        nextStatus === 'ACTIVE'
+          ? `${centre.name} activated.`
+          : `${centre.name} deactivated.`
+      )
+    } catch (actionError) {
+      toast.show('error', friendlyMessage(actionError))
+    } finally {
+      setCentreBusyId(null)
     }
   }
 
@@ -460,9 +492,11 @@ function AdminUserManagementPage({ role }: { role: ManagedRole }) {
                     <tr>
                       <th scope="col">Centre name</th>
                       <th scope="col">Centre ID</th>
+                      <th scope="col">Owner</th>
                       <th scope="col">Status</th>
                       <th scope="col">Address</th>
                       <th scope="col">Created</th>
+                      <th scope="col">Actions</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -470,9 +504,29 @@ function AdminUserManagementPage({ role }: { role: ManagedRole }) {
                       <tr key={centre.id}>
                         <td>{centre.name}</td>
                         <td>{centre.id}</td>
-                        <td>{centre.status ?? '—'}</td>
+                        <td>
+                          {centre.managerUserId
+                            ? data.users.find((account) => account.id === centre.managerUserId)?.name
+                              || centre.managerUserId
+                            : '—'}
+                        </td>
+                        <td>{centre.status}</td>
                         <td>{addressLabel(centre.address)}</td>
                         <td>{dateLabel(centre.createdAt)}</td>
+                        <td>
+                          <button
+                            className={centre.status === 'ACTIVE' ? 'btn btn-secondary' : 'btn btn-primary'}
+                            type="button"
+                            disabled={centreBusyId !== null}
+                            onClick={() => void updateLocationStatus(centre)}
+                          >
+                            {centreBusyId === centre.id
+                              ? 'Updating…'
+                              : centre.status === 'ACTIVE'
+                                ? 'Deactivate'
+                                : 'Activate'}
+                          </button>
+                        </td>
                       </tr>
                     ))}
                   </tbody>

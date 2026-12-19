@@ -9,6 +9,7 @@ export interface AuthState {
   signIn: (email: string, password: string) => Promise<User>
   signUp: (input: SignUpInput) => Promise<void>
   confirmSignUp: (email: string, code: string) => Promise<void>
+  refreshUser: () => Promise<User>
   signOut: () => Promise<void>
 }
 

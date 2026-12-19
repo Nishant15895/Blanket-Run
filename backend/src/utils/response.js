@@ -1,10 +1,16 @@
 "use strict";
 
+const PRODUCTION_FRONTEND_ORIGIN = "https://blanket-run-imwgqe.amplify.app";
+const LOCAL_FRONTEND_ORIGIN = "http://localhost:5173";
+
 function allowedOrigins(environment) {
-  return (environment.CORS_ALLOWED_ORIGINS || environment.FRONTEND_ORIGIN || "http://localhost:5173")
-    .split(",")
-    .map((origin) => origin.trim())
-    .filter(Boolean);
+  const configuredOrigins = environment.CORS_ALLOWED_ORIGINS || environment.FRONTEND_ORIGIN;
+  const origins = configuredOrigins
+    ? configuredOrigins.split(",")
+      .map((origin) => origin.trim())
+      .filter((origin) => Boolean(origin) && origin !== "*")
+    : [LOCAL_FRONTEND_ORIGIN];
+  return [...new Set([...origins, PRODUCTION_FRONTEND_ORIGIN])];
 }
 
 function isAllowedOrigin(origin, environment = process.env) {
@@ -16,25 +22,25 @@ function corsHeaders(event, environment = process.env) {
     ? event.headers.origin || event.headers.Origin
     : undefined;
   const origins = allowedOrigins(environment);
-  const origin = requestOrigin && origins.includes(requestOrigin)
-    ? requestOrigin
-    : origins[0];
-  return {
+  const headers = {
     "access-control-allow-credentials": "true",
-    "access-control-allow-headers": "Authorization,Content-Type",
-    "access-control-allow-methods": "GET,POST,PATCH,PUT,DELETE,OPTIONS",
-    "access-control-allow-origin": origin,
+    "access-control-allow-headers": "Authorization, Content-Type",
+    "access-control-allow-methods": "GET, POST, PATCH, PUT, DELETE, OPTIONS",
     "content-type": "application/json; charset=utf-8",
     vary: "Origin",
   };
+  if (requestOrigin && origins.includes(requestOrigin)) {
+    headers["access-control-allow-origin"] = requestOrigin;
+  }
+  return headers;
 }
 
 function gatewayResponse(statusCode, body, options = {}) {
   const response = {
     statusCode,
     headers: {
-      ...corsHeaders(options.event, options.environment),
       ...(options.headers || {}),
+      ...corsHeaders(options.event, options.environment),
     },
     body: JSON.stringify(body),
     isBase64Encoded: false,

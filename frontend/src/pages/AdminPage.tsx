@@ -20,6 +20,7 @@ import {
   listUsers,
   reviewUser,
   type AdminDashboardData,
+  type AdminCentre,
 } from '../services/authClient'
 import { friendlyMessage } from '../services/errors'
 import { ROLE_LABELS, type AccountStatus, type Role, type User } from '../types'
@@ -39,7 +40,7 @@ const TABS: { key: RegistrationTab; label: string }[] = [
 export default function AdminPage() {
   const [users, setUsers] = useState<User[] | null>(null)
   const [registrations, setRegistrations] = useState<User[]>([])
-  const [centres, setCentres] = useState<{ id: string; name: string }[]>([])
+  const [centres, setCentres] = useState<AdminCentre[]>([])
   const [dashboard, setDashboard] = useState<AdminDashboardData | null>(null)
   const [error, setError] = useState('')
   const [tab, setTab] = useState<RegistrationTab>('PENDING')
@@ -193,7 +194,7 @@ function UserCard({
   onDone,
 }: {
   user: User
-  centres: { id: string; name: string }[]
+  centres: AdminCentre[]
   onDone: () => void
 }) {
   const toast = useToast()
@@ -204,14 +205,10 @@ function UserCard({
   const centreName =
     centres.find((centre) => centre.id === user.centreId)?.name ??
     'Unknown centre'
+  const availableCentres = centres.filter((centre) => centre.status === 'ACTIVE')
 
   async function decide(status: 'ACTIVE' | 'REJECTED') {
     if (user.status !== 'PENDING') return
-
-    if (status === 'ACTIVE' && role === 'CENTRE' && !centreId) {
-      toast.show('error', 'Please select a centre before approving.')
-      return
-    }
 
     setBusy(true)
     try {
@@ -286,19 +283,24 @@ function UserCard({
 
             {role === 'CENTRE' && (
               <label>
-                Assign centre
+                Assign existing centre (optional)
                 <select
                   value={centreId}
                   disabled={busy}
                   onChange={(event) => setCentreId(event.target.value)}
                 >
-                  <option value="">Choose a centre</option>
-                  {centres.map((centre) => (
+                  <option value="">No centre assigned yet</option>
+                  {availableCentres.map((centre) => (
                     <option key={centre.id} value={centre.id}>
                       {centre.name}
                     </option>
                   ))}
                 </select>
+                {availableCentres.length === 0 && (
+                  <span className="muted small">
+                    Approve without an assignment. The owner can submit a physical centre profile afterward.
+                  </span>
+                )}
               </label>
             )}
           </div>

@@ -1,8 +1,8 @@
 "use strict";
 
+const { PutCommand } = require("@aws-sdk/lib-dynamodb");
 const {
   DeleteCommand,
-  PutCommand,
   activityPut,
   asConflict,
   getByKey,

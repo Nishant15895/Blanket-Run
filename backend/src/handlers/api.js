@@ -61,6 +61,7 @@ function validateOrigin(event, method, environment) {
 
 function createHandler(options = {}) {
   const environment = options.environment || process.env;
+  const logger = options.logger || console;
   const aws = options.aws || require("../config/aws");
   const database = options.database || createDatabase({
     client: options.documentClient || aws.documentClient,
@@ -70,6 +71,7 @@ function createHandler(options = {}) {
     client: options.cognitoClient || aws.cognitoClient,
     database,
     environment,
+    logger,
   });
   const uploads = options.uploads || createUploadService({
     s3Client: options.s3Client || aws.s3Client,
@@ -155,7 +157,7 @@ function createHandler(options = {}) {
       return errorResponse(error, {
         event,
         environment,
-        logger: options.logger || console,
+        logger,
       });
     }
   };

@@ -2,7 +2,12 @@
 
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { TransactWriteCommand, QueryCommand, GetCommand } = require("@aws-sdk/lib-dynamodb");
+const {
+  GetCommand,
+  PutCommand,
+  QueryCommand,
+  TransactWriteCommand,
+} = require("@aws-sdk/lib-dynamodb");
 const { createDatabase } = require("../src/database");
 const { ConflictError, ValidationError } = require("../src/database/errors");
 
@@ -69,6 +74,124 @@ test("queryAll follows every LastEvaluatedKey page", async () => {
   assert.deepEqual(result, { items: [{ userId: "user-1" }, { userId: "user-2" }], nextKey: undefined });
   assert.equal(client.calls.length, 2);
   assert.deepEqual(client.calls[1].input.ExclusiveStartKey, key);
+});
+
+test("centre owner profile creates an inactive centre and associates it atomically", async () => {
+  const owner = {
+    userId: "centre-owner-1",
+    accountStatus: "ACTIVE",
+    approvedRole: "CENTRE",
+  };
+  const client = createMockClient((command) => {
+    if (command instanceof GetCommand) return { Item: owner };
+    if (command instanceof QueryCommand) return { Items: [] };
+    if (command instanceof TransactWriteCommand) return {};
+    throw new Error(`Unexpected command: ${command.constructor.name}`);
+  });
+  const db = createDb(client);
+
+  const centre = await db.centres.createCentreProfile({
+    name: "North Distribution Centre",
+    address: {
+      line1: "12 Example Road",
+      city: "Bengaluru",
+      region: "Karnataka",
+      postalCode: "560001",
+      country: "IN",
+    },
+    contact: {
+      name: "Centre Contact",
+      phone: "+918000000000",
+      email: "centre@example.org",
+    },
+    latitude: 12.9716,
+    longitude: 77.5946,
+  }, owner.userId, {
+    actorUserId: owner.userId,
+    actorRole: "CENTRE",
+  });
+
+  assert.equal(centre.centreId, "generated-1");
+  assert.equal(centre.status, "INACTIVE");
+  assert.equal(centre.managerUserId, owner.userId);
+  const transaction = client.calls.find((command) => command instanceof TransactWriteCommand);
+  assert.equal(transaction.input.TransactItems.length, 3);
+  assert.equal(transaction.input.TransactItems[0].Put.Item.status, "INACTIVE");
+  assert.equal(transaction.input.TransactItems[0].Put.Item.managerUserId, owner.userId);
+  assert.equal(transaction.input.TransactItems[1].Update.TableName, "Users");
+  assert.equal(transaction.input.TransactItems[1].Update.Key.userId, owner.userId);
+  assert.equal(
+    transaction.input.TransactItems[1].Update.ConditionExpression,
+    "#accountStatus = :active AND #approvedRole = :centre AND attribute_not_exists(#centreId)",
+  );
+  assert.equal(transaction.input.TransactItems[1].Update.ExpressionAttributeValues[":centreId"], centre.centreId);
+});
+
+test("centre owner cannot create a duplicate manager profile", async () => {
+  const owner = {
+    userId: "centre-owner-1",
+    accountStatus: "ACTIVE",
+    approvedRole: "CENTRE",
+  };
+  const client = createMockClient((command) => {
+    if (command instanceof GetCommand) return { Item: owner };
+    if (command instanceof QueryCommand) {
+      return {
+        Items: [{ centreId: "existing-centre", managerUserId: owner.userId }],
+      };
+    }
+    throw new Error(`Unexpected command: ${command.constructor.name}`);
+  });
+  const db = createDb(client);
+
+  await assert.rejects(
+    db.centres.createCentreProfile({}, owner.userId, {
+      actorUserId: owner.userId,
+      actorRole: "CENTRE",
+    }),
+    ConflictError,
+  );
+  assert.equal(client.calls.some((command) => command instanceof TransactWriteCommand), false);
+});
+
+test("registration recovery is saved with the DynamoDB document PutCommand", async () => {
+  const client = createMockClient((command) => {
+    assert.ok(command instanceof PutCommand);
+    return {};
+  });
+  const db = createDb(client);
+
+  await db.users.saveRegistrationRecovery({
+    email: " User@Example.org ",
+    userId: "cognito-user-1",
+    registration: {
+      fullName: "A User",
+      phone: "+14155550123",
+      address: "San Francisco",
+      requestedRole: "DONOR",
+      passwordSetupRequired: true,
+    },
+  });
+
+  assert.equal(client.calls.length, 1);
+  assert.deepEqual(client.calls[0].input, {
+    TableName: "Users",
+    Item: {
+      userId: "RECONCILE#user@example.org",
+      itemType: "REGISTRATION_RECOVERY",
+      email: "user@example.org",
+      cognitoUserId: "cognito-user-1",
+      fullName: "A User",
+      phone: "+14155550123",
+      address: "San Francisco",
+      requestedRole: "DONOR",
+      passwordSetupRequired: true,
+      createdAt: "2026-12-17T06:20:00.000Z",
+    },
+    ConditionExpression: "attribute_not_exists(#userId) OR #itemType = :recovery",
+    ExpressionAttributeNames: { "#userId": "userId", "#itemType": "itemType" },
+    ExpressionAttributeValues: { ":recovery": "REGISTRATION_RECOVERY" },
+  });
 });
 
 test("pending registration atomically reserves a normalized email", async () => {
