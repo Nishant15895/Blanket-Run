@@ -3,7 +3,7 @@
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const test = require("node:test");
-const { SignUpCommand, AdminDeleteUserCommand } = require("@aws-sdk/client-cognito-identity-provider");
+const { SignUpCommand, ConfirmSignUpCommand } = require("@aws-sdk/client-cognito-identity-provider");
 const { PutObjectCommand } = require("@aws-sdk/client-s3");
 const {
   actorFrom,
@@ -37,6 +37,69 @@ function cognitoClaims(overrides = {}) {
     exp: Math.floor(Date.now() / 1000) + 3600,
     ...overrides,
   };
+}
+
+function volunteerManagementHandler({ users, tasks }) {
+  const statusUpdates = [];
+  const database = {
+    users: {
+      async getUser(userId) {
+        return users[userId] ? { ...users[userId] } : null;
+      },
+      async updateAccountStatus(input) {
+        statusUpdates.push(input);
+        const user = users[input.userId];
+        if (!user || user.accountStatus !== input.expectedStatus) {
+          throw new Error("User status changed concurrently");
+        }
+        user.accountStatus = input.status;
+        return { ...user };
+      },
+    },
+    tasks,
+  };
+  const tokenUsers = {
+    "admin-token": "admin-1",
+    "volunteer-token": "volunteer-1",
+  };
+  const handler = createHandler({
+    aws: {},
+    database,
+    cognito: {
+      async login() {
+        return {
+          AccessToken: "volunteer-token",
+          RefreshToken: "test-refresh-token",
+          ExpiresIn: 3600,
+        };
+      },
+    },
+    uploads: {},
+    environment: {
+      AWS_REGION: "ap-southeast-2",
+      COGNITO_USER_POOL_ID: "ap-southeast-2_testpool",
+      COGNITO_CLIENT_ID: "test-client",
+      SESSION_COOKIE_SECURE: "true",
+    },
+    verifyToken: async (token) => {
+      const userId = tokenUsers[token];
+      if (!userId || !users[userId]) throw new Error("Invalid test token");
+      return cognitoClaims({ sub: userId, email: users[userId].email });
+    },
+    logger: { error() {} },
+  });
+
+  function request(method, rawPath, token, body) {
+    return handler({
+      version: "2.0",
+      rawPath,
+      headers: token ? { authorization: `Bearer ${token}` } : {},
+      requestContext: { http: { method } },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+  }
+
+  return { database, request, statusUpdates };
 }
 
 test("success and error responses use a consistent envelope without exposing stack details", () => {
@@ -162,7 +225,190 @@ test("authorization derives roles and account status from the user record, not J
   );
 });
 
-test("registration reconciliation retries a Cognito user without persisting passwords", async () => {
+test("admin suspension and reactivation gate volunteer login and task access", async () => {
+  const users = {
+    "admin-1": {
+      userId: "admin-1",
+      email: "admin@example.org",
+      approvedRole: "ADMIN",
+      accountStatus: "ACTIVE",
+    },
+    "volunteer-1": {
+      userId: "volunteer-1",
+      email: "volunteer@example.org",
+      approvedRole: "VOLUNTEER",
+      accountStatus: "ACTIVE",
+    },
+  };
+  const taskCalls = {
+    available: 0,
+    assigned: 0,
+    history: 0,
+    claim: 0,
+    getTask: 0,
+    updateStatus: 0,
+  };
+  const tasks = {
+    async listByStatus() {
+      taskCalls.available += 1;
+      return { items: [], nextKey: undefined };
+    },
+    async listByVolunteer({ status }) {
+      taskCalls[status === "COMPLETED" ? "history" : "assigned"] += 1;
+      return { items: [], nextKey: undefined };
+    },
+    async claimTask(input) {
+      taskCalls.claim += 1;
+      return { taskId: input.taskId, volunteerUserId: input.volunteerUserId };
+    },
+    async getTask(taskId) {
+      taskCalls.getTask += 1;
+      return {
+        taskId,
+        taskType: "DONATION_PICKUP",
+        volunteerUserId: "volunteer-1",
+        status: "CLAIMED",
+      };
+    },
+    async updateStatus(input) {
+      taskCalls.updateStatus += 1;
+      return { taskId: input.taskId, status: input.status };
+    },
+  };
+  const { request, statusUpdates } = volunteerManagementHandler({ users, tasks });
+
+  const suspended = await request(
+    "PATCH",
+    "/admin/users/volunteer-1/suspend",
+    "admin-token"
+  );
+  assert.equal(suspended.statusCode, 200);
+  assert.equal(JSON.parse(suspended.body).data.accountStatus, "SUSPENDED");
+  assert.deepEqual(statusUpdates[0], {
+    userId: "volunteer-1",
+    expectedStatus: "ACTIVE",
+    status: "SUSPENDED",
+    reviewedBy: "admin-1",
+  });
+
+  const rejectedLogin = await request("POST", "/auth/login", undefined, {
+    email: "volunteer@example.org",
+    password: "fake-test-password",
+  });
+  assert.equal(rejectedLogin.statusCode, 403);
+  assert.equal((rejectedLogin.cookies || []).length, 0);
+
+  const suspendedRequests = [
+    ["GET", "/volunteer/tasks/available"],
+    ["GET", "/volunteer/tasks/assigned"],
+    ["GET", "/volunteer/tasks/history"],
+    ["POST", "/volunteer/tasks/task-1/claim"],
+    ["PATCH", "/volunteer/tasks/task-1/status", { status: "IN_PROGRESS" }],
+  ];
+  for (const [method, path, body] of suspendedRequests) {
+    const response = await request(method, path, "volunteer-token", body);
+    assert.equal(response.statusCode, 403, `${method} ${path} should be forbidden`);
+  }
+  assert.deepEqual(taskCalls, {
+    available: 0,
+    assigned: 0,
+    history: 0,
+    claim: 0,
+    getTask: 0,
+    updateStatus: 0,
+  });
+
+  const reactivated = await request(
+    "PATCH",
+    "/admin/users/volunteer-1/reactivate",
+    "admin-token"
+  );
+  assert.equal(reactivated.statusCode, 200);
+  assert.equal(JSON.parse(reactivated.body).data.accountStatus, "ACTIVE");
+  assert.deepEqual(statusUpdates[1], {
+    userId: "volunteer-1",
+    expectedStatus: "SUSPENDED",
+    status: "ACTIVE",
+    reviewedBy: "admin-1",
+  });
+
+  const acceptedLogin = await request("POST", "/auth/login", undefined, {
+    email: "volunteer@example.org",
+    password: "fake-test-password",
+  });
+  assert.equal(acceptedLogin.statusCode, 200);
+  assert.equal((acceptedLogin.cookies || []).length, 2);
+
+  const available = await request(
+    "GET",
+    "/volunteer/tasks/available",
+    "volunteer-token"
+  );
+  const claim = await request(
+    "POST",
+    "/volunteer/tasks/task-1/claim",
+    "volunteer-token"
+  );
+  const update = await request(
+    "PATCH",
+    "/volunteer/tasks/task-1/status",
+    "volunteer-token",
+    { status: "IN_PROGRESS" }
+  );
+  assert.equal(available.statusCode, 200);
+  assert.equal(claim.statusCode, 200);
+  assert.equal(update.statusCode, 200);
+  assert.equal(taskCalls.available, 1);
+  assert.equal(taskCalls.claim, 1);
+  assert.equal(taskCalls.getTask, 1);
+  assert.equal(taskCalls.updateStatus, 1);
+});
+
+test("non-admin users cannot suspend or reactivate accounts", async () => {
+  const users = {
+    "admin-1": {
+      userId: "admin-1",
+      email: "admin@example.org",
+      approvedRole: "ADMIN",
+      accountStatus: "ACTIVE",
+    },
+    "volunteer-1": {
+      userId: "volunteer-1",
+      email: "volunteer@example.org",
+      approvedRole: "VOLUNTEER",
+      accountStatus: "ACTIVE",
+    },
+    "volunteer-target": {
+      userId: "volunteer-target",
+      email: "target@example.org",
+      approvedRole: "VOLUNTEER",
+      accountStatus: "ACTIVE",
+    },
+    "volunteer-suspended": {
+      userId: "volunteer-suspended",
+      email: "suspended@example.org",
+      approvedRole: "VOLUNTEER",
+      accountStatus: "SUSPENDED",
+    },
+  };
+  const { request, statusUpdates } = volunteerManagementHandler({
+    users,
+    tasks: {},
+  });
+
+  for (const path of [
+    "/admin/users/volunteer-target/suspend",
+    "/admin/users/volunteer-suspended/reactivate",
+  ]) {
+    const response = await request("PATCH", path, "volunteer-token");
+    assert.equal(response.statusCode, 403, `${path} should be admin-only`);
+  }
+  assert.equal(statusUpdates.length, 0);
+  assert.equal(users["volunteer-target"].accountStatus, "ACTIVE");
+  assert.equal(users["volunteer-suspended"].accountStatus, "SUSPENDED");
+});
+
+test("registration creates a pending user only after successful OTP verification", async () => {
   let recovery = null;
   let createCount = 0;
   const savedUsers = [];
@@ -174,7 +420,6 @@ test("registration reconciliation retries a Cognito user without persisting pass
       async createPendingUser(input) {
         savedUsers.push(input);
         createCount += 1;
-        if (createCount === 1) throw new Error("DynamoDB write failed");
         return { ...input, accountStatus: "PENDING" };
       },
       async getUser() {
@@ -193,19 +438,29 @@ test("registration reconciliation retries a Cognito user without persisting pass
       },
     },
   };
+
   const cognitoCalls = [];
   const cognitoClient = {
     async send(command) {
       cognitoCalls.push(command);
-      if (command instanceof SignUpCommand) return { UserSub: "cognito-user-1" };
-      if (command instanceof AdminDeleteUserCommand) {
-        const error = new Error("Insufficient IAM permission");
-        error.name = "AccessDeniedException";
+
+      if (command instanceof SignUpCommand) {
+        return { UserSub: "cognito-user-1" };
+      }
+
+      if (command instanceof ConfirmSignUpCommand) {
+        if (command.input.ConfirmationCode === "123456") {
+          return {};
+        }
+        const error = new Error("Invalid confirmation code");
+        error.name = "CodeMismatchException";
         throw error;
       }
+
       throw new Error(`Unexpected command ${command.constructor.name}`);
     },
   };
+
   const service = createCognitoService({
     client: cognitoClient,
     database,
@@ -214,6 +469,7 @@ test("registration reconciliation retries a Cognito user without persisting pass
       COGNITO_USER_POOL_ID: "pool-id",
     },
   });
+
   const input = {
     email: "user@example.org",
     fullName: "A User",
@@ -222,18 +478,41 @@ test("registration reconciliation retries a Cognito user without persisting pass
     requestedRole: "DONOR",
   };
 
-  await assert.rejects(service.register(input), (error) => (
-    error instanceof HttpError && error.statusCode === 503
-  ));
+  // Signup creates a Cognito account and temporary registration record only.
+  const registration = await service.register(input);
+  assert.equal(registration.emailConfirmationRequired, true);
+  assert.equal(registration.passwordSetupRequired, true);
+  assert.equal(createCount, 0);
+  assert.ok(recovery);
   assert.equal(recovery.cognitoUserId, "cognito-user-1");
   assert.equal(Object.prototype.hasOwnProperty.call(recovery, "password"), false);
 
-  const recovered = await service.register(input);
-  assert.equal(recovered.recovered, true);
-  assert.equal(recovered.passwordSetupRequired, true);
+  // An invalid OTP must not create a pending user.
+  await assert.rejects(
+    service.confirmRegistration({ email: input.email, code: "000000" }),
+    (error) => error instanceof HttpError && error.statusCode === 400,
+  );
+  assert.equal(createCount, 0);
+  assert.ok(recovery);
+
+  // A valid OTP creates the pending user and removes the temporary record.
+  const confirmed = await service.confirmRegistration({
+    email: input.email,
+    code: "123456",
+  });
+  assert.equal(createCount, 1);
+  assert.equal(confirmed.user.accountStatus, "PENDING");
+  assert.equal(confirmed.user.requestedRole, "DONOR");
   assert.equal(recovery, null);
-  assert.equal(cognitoCalls.filter((command) => command instanceof SignUpCommand).length, 1);
-  assert.equal(savedUsers.every((userInput) => !Object.hasOwn(userInput, "password")), true);
+
+  assert.equal(
+    cognitoCalls.filter((command) => command instanceof SignUpCommand).length,
+    1,
+  );
+  assert.equal(
+    savedUsers.every((userInput) => !Object.hasOwn(userInput, "password")),
+    true,
+  );
 });
 
 test("S3 upload URLs are scoped, short-lived, and bound to declared image size and type", async () => {
@@ -345,4 +624,3 @@ test("cookie-authenticated writes require an allowed Origin", async () => {
   assert.equal(response.statusCode, 403);
   assert.equal(logoutCalled, false);
 });
-

@@ -1,4 +1,12 @@
-﻿import { LayoutDashboard, HeartHandshake, ClipboardList, Route, UserCheck, type LucideIcon } from 'lucide-react'
+﻿import {
+  ClipboardList,
+  HeartHandshake,
+  LayoutDashboard,
+  Route,
+  Users,
+  Warehouse,
+  type LucideIcon,
+} from 'lucide-react'
 import type { Role, User } from '../types'
 
 export interface AppPage {
@@ -8,12 +16,14 @@ export interface AppPage {
   roles: Role[]
 }
 
-const ALL: Role[] = ['ADMIN', 'DONOR', 'VOLUNTEER', 'CENTRE']
-
 export const APP_PAGES: AppPage[] = [
-  { path: '/admin', label: 'Accounts', icon: UserCheck, roles: ['ADMIN'] },
-  { path: '/dashboard', label: 'Dashboard', icon: LayoutDashboard, roles: ALL },
-  { path: '/needs', label: 'Centre Needs', icon: HeartHandshake, roles: ALL },
+  { path: '/admin', label: 'Admin Dashboard', icon: LayoutDashboard, roles: ['ADMIN'] },
+  { path: '/admin/volunteers', label: 'Volunteer Management', icon: Users, roles: ['ADMIN'] },
+  { path: '/admin/donors', label: 'Donor Management', icon: HeartHandshake, roles: ['ADMIN'] },
+  { path: '/admin/centres', label: 'Centre Management', icon: Warehouse, roles: ['ADMIN'] },
+  { path: '/admin/needs', label: 'Centre Needs', icon: ClipboardList, roles: ['ADMIN'] },
+  { path: '/dashboard', label: 'Dashboard', icon: LayoutDashboard, roles: ['DONOR'] },
+  { path: '/needs', label: 'Centre Needs', icon: HeartHandshake, roles: ['CENTRE'] },
   { path: '/board', label: 'Pickup Board', icon: ClipboardList, roles: ['VOLUNTEER', 'CENTRE'] },
   { path: '/route', label: 'My Route', icon: Route, roles: ['VOLUNTEER'] },
 ]

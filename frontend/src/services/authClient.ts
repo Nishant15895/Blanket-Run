@@ -18,10 +18,17 @@ interface ApiUser {
   email: string
   name?: string
   fullName?: string
-  role: Role
-  status: AccountStatus
+  role?: Role
+  requestedRole?: Role
+  approvedRole?: Role
+  status?: AccountStatus
+  accountStatus?: AccountStatus
   centreId?: string | null
   organisationName?: string
+  createdAt?: string
+  phone?: string
+  address?: User['address']
+  roleCreatedAt?: string
 }
 
 interface ApiResponse<T> {
@@ -30,15 +37,78 @@ interface ApiResponse<T> {
   message?: string
 }
 
+const ROLES: Role[] = ['ADMIN', 'DONOR', 'VOLUNTEER', 'CENTRE']
+const ACCOUNT_STATUSES: AccountStatus[] = [
+  'PENDING',
+  'ACTIVE',
+  'REJECTED',
+  'SUSPENDED',
+]
+
+function isRole(value: string | undefined): value is Role {
+  return value !== undefined && ROLES.includes(value as Role)
+}
+
 function normalizeUser(user: ApiUser): User {
+  const indexedRole = user.roleCreatedAt?.split('#')[0]
+  const role =
+    user.approvedRole ??
+    user.role ??
+    user.requestedRole ??
+    (isRole(indexedRole) ? indexedRole : undefined)
+  const status = user.accountStatus ?? user.status
+  const id = user.id ?? user.userId
+
+  if (!id || !user.email || !role || !isRole(role)) {
+    throw new Error('The user record is missing its ID, email, or supported role.')
+  }
+  if (!status || !ACCOUNT_STATUSES.includes(status)) {
+    throw new Error('The user record is missing a supported account status.')
+  }
+
   return {
-    id: user.id ?? user.userId ?? '',
+    id,
     email: user.email,
     name: user.name ?? user.fullName ?? '',
-    role: user.role,
-    status: user.status,
+    role,
+    status,
     centreId: user.centreId ?? null,
+    organisationName: user.organisationName,
+    createdAt: user.createdAt ?? user.roleCreatedAt?.split('#')[1],
+    phone: user.phone,
+    address: user.address,
   }
+}
+
+async function listAllPages<T>(endpoint: string): Promise<T[]> {
+  const items: T[] = []
+  const seenCursors = new Set<string>()
+  let cursor: string | undefined
+
+  do {
+    const separator = endpoint.includes('?') ? '&' : '?'
+    const pageEndpoint = cursor
+      ? `${endpoint}${separator}cursor=${encodeURIComponent(cursor)}`
+      : endpoint
+    const result = await apiRequest<ApiResponse<{
+      items: T[]
+      nextCursor?: string | null
+    }>>(pageEndpoint)
+    const page = result.data
+
+    if (!page || !Array.isArray(page.items)) {
+      throw new Error(result.message || 'The API did not return a valid list.')
+    }
+
+    items.push(...page.items)
+    cursor = page.nextCursor ?? undefined
+    if (cursor && seenCursors.has(cursor)) {
+      throw new Error('The API returned a repeated pagination cursor.')
+    }
+    if (cursor) seenCursors.add(cursor)
+  } while (cursor)
+
+  return items
 }
 
 export async function signIn(
@@ -57,38 +127,62 @@ export async function signIn(
 
   if (!user) {
     throw new Error(
-      'Login succeeded but user information was not returned.'
+      result.message || 'Login succeeded but user information was not returned.'
     )
   }
 
   return normalizeUser(user)
 }
 
-export async function signUp(input: SignUpInput): Promise<User> {
-  const result = await apiRequest<ApiResponse<{ user: ApiUser }>>(
-    '/auth/register',
+// Register user and trigger Cognito email verification.
+export async function signUp(input: SignUpInput): Promise<void> {
+  const result = await apiRequest<
+    ApiResponse<{
+      email?: string
+      emailConfirmationRequired?: boolean
+      passwordSetupRequired?: boolean
+    }>
+  >('/auth/register', {
+    method: 'POST',
+    body: JSON.stringify({
+      email: input.email,
+      password: input.password,
+      fullName: input.name,
+      phone: input.phone,
+      address: input.address,
+      requestedRole: input.role,
+      organisationName: input.organisationName,
+    }),
+  })
+
+  if (!result.data?.emailConfirmationRequired) {
+    throw new Error(
+      result.message || 'Registration did not initiate email verification.'
+    )
+  }
+}
+
+// Confirm OTP and create the pending registration.
+export async function confirmSignUp(
+  email: string,
+  code: string
+): Promise<void> {
+  const result = await apiRequest<ApiResponse<Record<string, never>>>(
+    '/auth/confirm-registration',
     {
       method: 'POST',
       body: JSON.stringify({
-        email: input.email,
-        password: input.password,
-        fullName: input.name,
-        phone: input.phone,
-        address: input.address,
-        requestedRole: input.role,
-        organisationName: input.organisationName,
+        email,
+        code,
       }),
     }
   )
 
-  if (!result.data?.user) {
+  if (!result.data) {
     throw new Error(
-      result.message ||
-        'Registration submitted, but user information was not returned.'
+      result.message || 'Email verification could not be completed.'
     )
   }
-
-  return normalizeUser(result.data.user)
 }
 
 export async function signOut(): Promise<void> {
@@ -111,34 +205,95 @@ export async function getCurrentUser(): Promise<User | null> {
   }
 }
 
+// The unfiltered admin users route paginates across every account status.
 export async function listUsers(): Promise<User[]> {
-  const result = await apiRequest<ApiResponse<{ items: ApiUser[] }>>(
-    '/admin/users'
-  )
-
-  return (result.data?.items ?? []).map(normalizeUser)
+  return (await listAllPages<ApiUser>('/admin/users')).map(normalizeUser)
 }
 
+export async function getAdminUserDetails(userId: string): Promise<User> {
+  const result = await apiRequest<ApiResponse<ApiUser>>(
+    `/admin/users/${encodeURIComponent(userId)}`
+  )
+
+  if (!result.data) {
+    throw new Error(result.message || 'Account details were not returned.')
+  }
+
+  return normalizeUser(result.data)
+}
+
+async function updateVolunteerAccount(
+  userId: string,
+  action: 'suspend' | 'reactivate'
+): Promise<User> {
+  const result = await apiRequest<ApiResponse<ApiUser>>(
+    `/admin/users/${encodeURIComponent(userId)}/${action}`,
+    { method: 'PATCH' }
+  )
+
+  if (!result.data) {
+    throw new Error(result.message || 'The volunteer account was not updated.')
+  }
+
+  return normalizeUser(result.data)
+}
+
+export function suspendVolunteer(userId: string): Promise<User> {
+  return updateVolunteerAccount(userId, 'suspend')
+}
+
+export function reactivateVolunteer(userId: string): Promise<User> {
+  return updateVolunteerAccount(userId, 'reactivate')
+}
+
+export interface AdminDonation {
+  donationId: string
+  donorUserId: string
+  itemCategory: string
+  quantity: number
+  status: string
+  createdAt: string
+}
+
+export function listAdminDonations(): Promise<AdminDonation[]> {
+  return listAllPages<AdminDonation>('/admin/donations')
+}
+
+// Fetch registration requests specifically for the Waiting tab.
+export async function listRegistrations(
+  status: AccountStatus = 'PENDING'
+): Promise<User[]> {
+  return (
+    await listAllPages<ApiUser>(
+      `/admin/registrations?status=${encodeURIComponent(status)}`
+    )
+  ).map(normalizeUser)
+}
+
+// Approve or reject a registration.
 export async function reviewUser(
   userId: string,
-  status: Exclude<AccountStatus, 'PENDING'>,
+  status: Exclude<AccountStatus, 'PENDING' | 'SUSPENDED'>,
   role?: Role,
   centreId?: string | null
 ): Promise<User> {
+  const body =
+    status === 'REJECTED'
+      ? {}
+      : {
+          approvedRole: role,
+          ...(role === 'CENTRE' && centreId
+            ? { centreId }
+            : {}),
+        }
+
   const result = await apiRequest<ApiResponse<ApiUser>>(
     status === 'REJECTED'
       ? `/admin/users/${userId}/reject`
       : `/admin/users/${userId}/approve`,
     {
       method: 'PATCH',
-      body: JSON.stringify(
-        status === 'REJECTED'
-          ? {}
-          : {
-              approvedRole: role,
-              centreId: role === 'CENTRE' ? centreId : null,
-            }
-      ),
+      body: JSON.stringify(body),
     }
   )
 
@@ -151,20 +306,129 @@ export async function reviewUser(
   return normalizeUser(result.data)
 }
 
-export async function listCentres(): Promise<
-  { id: string; name: string }[]
-> {
-  const result = await apiRequest<{
-    data: {
-      items: {
-        centreId: string
-        name: string
-      }[]
-    }
+export interface AdminCentre {
+  id: string
+  name: string
+  status?: 'ACTIVE' | 'INACTIVE'
+  address?: User['address']
+  createdAt?: string
+}
+
+export async function listCentres(): Promise<AdminCentre[]> {
+  const centres = await listAllPages<{
+    centreId: string
+    name: string
+    status?: 'ACTIVE' | 'INACTIVE'
+    address?: User['address']
+    createdAt?: string
   }>('/admin/centres')
 
-  return (result.data?.items ?? []).map((centre) => ({
+  return centres.map((centre) => ({
     id: centre.centreId,
     name: centre.name,
+    status: centre.status,
+    address: centre.address,
+    createdAt: centre.createdAt,
   }))
+}
+
+export interface AdminDashboardData {
+  users: Record<string, number>
+  donations: Record<string, number>
+  tasks: Record<string, number>
+  shelterRequests: Record<string, number>
+  activeCentresOnFirstPage: number
+  inventoryItemsOnFirstPage: number
+  truncated: boolean
+}
+
+export async function getAdminDashboard(): Promise<AdminDashboardData> {
+  const result = await apiRequest<{ data: AdminDashboardData }>(
+    '/admin/dashboard'
+  )
+
+  return result.data
+}
+
+export type ShelterRequestStatus =
+  | 'SUBMITTED'
+  | 'UNDER_REVIEW'
+  | 'PARTIALLY_APPROVED'
+  | 'APPROVED'
+  | 'ALLOCATED'
+  | 'OUT_FOR_DELIVERY'
+  | 'FULFILLED'
+  | 'REJECTED'
+  | 'CANCELLED'
+
+export interface ShelterRequest {
+  requestId: string
+  shelterUserId: string
+  shelterName: string
+  itemCategory: string
+  requestedQty: number
+  approvedQty: number
+  deliveredQty: number
+  deliveryAddress: string | {
+    line1: string
+    city: string
+    region: string
+    postalCode: string
+    country: string
+  }
+  status: ShelterRequestStatus
+  createdAt: string
+  updatedAt: string
+}
+
+async function listShelterRequests(endpoint: string): Promise<ShelterRequest[]> {
+  return listAllPages<ShelterRequest>(endpoint)
+}
+
+export function listCentreRequests(): Promise<ShelterRequest[]> {
+  return listShelterRequests('/centre/requests?status=SUBMITTED')
+}
+
+export function listMyShelterRequests(): Promise<ShelterRequest[]> {
+  return listShelterRequests('/requests')
+}
+
+export function listAdminShelterRequests(): Promise<ShelterRequest[]> {
+  return listShelterRequests('/admin/requests?status=SUBMITTED')
+}
+
+export async function createShelterRequest(input: {
+  itemCategory: string
+  requestedQty: number
+  deliveryAddress: string
+}): Promise<ShelterRequest> {
+  const result = await apiRequest<ApiResponse<ShelterRequest>>('/requests', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  })
+
+  if (!result.data) {
+    throw new Error(result.message || 'The request was not returned.')
+  }
+
+  return result.data
+}
+
+export async function updateAdminShelterRequestStatus(
+  requestId: string,
+  status: 'UNDER_REVIEW' | 'REJECTED'
+): Promise<ShelterRequest> {
+  const result = await apiRequest<ApiResponse<ShelterRequest>>(
+    `/admin/requests/${encodeURIComponent(requestId)}/status`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ status }),
+    }
+  )
+
+  if (!result.data) {
+    throw new Error(result.message || 'The request status was not returned.')
+  }
+
+  return result.data
 }

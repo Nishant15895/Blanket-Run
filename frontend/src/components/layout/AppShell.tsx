@@ -22,7 +22,7 @@ export default function AppShell({ children }: { children: ReactNode }) {
 
   return (
     <div className="app-layout">
-      <header className="app-nav">
+      <header className={user.role === 'ADMIN' ? 'app-nav admin-nav' : 'app-nav'}>
         <a className="brand" href="#/" onClick={(event) => { event.preventDefault(); go('/') }}>
           <span className="brand-mark"><Snowflake size={20} strokeWidth={2.2} /></span>
           <span>blanket<span className="brand-run">run</span></span>

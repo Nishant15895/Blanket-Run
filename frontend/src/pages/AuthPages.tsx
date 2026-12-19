@@ -122,7 +122,7 @@ export function LoginPage() {
         </label>
 
         <button className="button button-primary button-full" disabled={busy} type="submit">
-          {busy ? 'Signing in…' : 'Sign in'} <ArrowRight size={18} />
+          {busy ? 'Signing in...' : 'Sign in'} <ArrowRight size={18} />
         </button>
 
         <p className="form-bottom">
@@ -143,7 +143,7 @@ const ROLE_HINTS: Record<RequestableRole, string> = {
 }
 
 export function SignupPage() {
-  const { signUp } = useAuth()
+  const { signUp, confirmSignUp } = useAuth()
 
   const [form, setForm] = useState({
     name: '',
@@ -157,6 +157,8 @@ export function SignupPage() {
 
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [awaitingOtp, setAwaitingOtp] = useState(false)
+  const [otp, setOtp] = useState('')
   const [sent, setSent] = useState(false)
 
   const update = <F extends keyof typeof form>(
@@ -189,6 +191,28 @@ export function SignupPage() {
           ? { organisationName: form.organisationName.trim() }
           : {}),
       })
+
+      setAwaitingOtp(true)
+    } catch (err) {
+      setError(friendlyMessage(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function verifyOtp(event: FormEvent) {
+    event.preventDefault()
+    setError('')
+
+    if (!otp.trim()) {
+      setError('Please enter the verification code.')
+      return
+    }
+
+    setBusy(true)
+
+    try {
+      await confirmSignUp(form.email.trim(), otp.trim())
       setSent(true)
     } catch (err) {
       setError(friendlyMessage(err))
@@ -205,11 +229,12 @@ export function SignupPage() {
     >
       {sent ? (
         <div className="access-form">
-          <span className="eyebrow">REQUEST SENT</span>
+          <span className="eyebrow">REQUEST SUBMITTED</span>
           <h2><CheckCircle2 size={26} /> Thank you, {form.name.trim()}!</h2>
           <div className="form-message">
-            Your registration has been submitted. An admin will verify your
-            account and requested role: <strong>{ROLE_LABELS[form.role]}</strong>.
+            Your email has been verified and your registration has been
+            submitted for administrator approval. Requested role:{' '}
+            <strong>{ROLE_LABELS[form.role]}</strong>.
             You can sign in once your account is approved.
           </div>
           <button
@@ -220,10 +245,62 @@ export function SignupPage() {
             Go to sign in <ArrowRight size={18} />
           </button>
         </div>
+      ) : awaitingOtp ? (
+        <form className="access-form" onSubmit={verifyOtp}>
+          <span className="eyebrow">EMAIL VERIFICATION</span>
+          <h2>Verify your email.</h2>
+
+          <p>
+            We have sent a verification code to <strong>{form.email}</strong>.
+            Enter that code below to complete your registration.
+          </p>
+
+          {error && <div className="form-message form-error" role="alert">{error}</div>}
+
+          <label>
+            Verification code
+            <div className="input-icon">
+              <Mail size={18} />
+              <input
+                type="text"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                placeholder="Enter OTP"
+                required
+                value={otp}
+                onChange={(event) => setOtp(event.target.value)}
+              />
+            </div>
+          </label>
+
+          <button
+            className="button button-primary button-full"
+            disabled={busy}
+            type="submit"
+          >
+            {busy ? 'Verifying...' : 'Verify email'} <ArrowRight size={18} />
+          </button>
+
+          <p className="form-bottom">
+            Wrong email?{' '}
+            <button
+              className="text-button"
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                setAwaitingOtp(false)
+                setOtp('')
+                setError('')
+              }}
+            >
+              Go back
+            </button>
+          </p>
+        </form>
       ) : (
         <form className="access-form" onSubmit={submit}>
           <span className="eyebrow">CREATE ACCOUNT</span>
-          <h2>Let’s get you started.</h2>
+          <h2>Let's get you started.</h2>
 
           {error && <div className="form-message form-error" role="alert">{error}</div>}
 
@@ -302,7 +379,7 @@ export function SignupPage() {
           </label>
 
           <fieldset className="role-picker">
-            <legend>I’m joining as</legend>
+            <legend>I'm joining as</legend>
             {(['DONOR', 'VOLUNTEER', 'CENTRE'] as RequestableRole[]).map((role) => (
               <label key={role} className={form.role === role ? 'selected' : ''}>
                 <input
@@ -336,7 +413,8 @@ export function SignupPage() {
           )}
 
           <button className="button button-primary button-full" disabled={busy} type="submit">
-            {busy ? 'Sending request…' : 'Request account'} <ArrowRight size={18} />
+            {busy ? 'Sending verification code...' : 'Continue to verification'}
+            <ArrowRight size={18} />
           </button>
 
           <p className="form-bottom">

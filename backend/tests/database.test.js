@@ -167,6 +167,95 @@ test("user approval changes status, approved role and role GSI value atomically"
   assert.equal(update.ExpressionAttributeValues[":roleCreatedAt"], "CENTRE#2026-12-16T05:00:00.000Z#cognito-sub-2");
 });
 
+test("suspending and reactivating a volunteer preserves task, donation and delivery history", async () => {
+  const user = {
+    userId: "volunteer-1",
+    email: "volunteer@example.org",
+    approvedRole: "VOLUNTEER",
+    accountStatus: "ACTIVE",
+    createdAt: "2026-12-16T05:00:00.000Z",
+    roleCreatedAt: "VOLUNTEER#2026-12-16T05:00:00.000Z#volunteer-1",
+  };
+  const records = {
+    tasks: [{ taskId: "task-1", volunteerUserId: "volunteer-1", status: "COMPLETED" }],
+    donations: [{ donationId: "donation-1", status: "RECEIVED" }],
+    deliveryHistory: [{ taskId: "delivery-1", volunteerUserId: "volunteer-1" }],
+    activityLogs: [{ eventId: "existing-event", targetId: "volunteer-1" }],
+  };
+  const existingRecords = JSON.parse(JSON.stringify(records));
+  const transactions = [];
+  const client = createMockClient((command) => {
+    if (command instanceof GetCommand) return { Item: { ...user } };
+    if (command instanceof TransactWriteCommand) {
+      const items = command.input.TransactItems;
+      transactions.push(items);
+      const update = items[0].Update;
+      user.accountStatus = update.ExpressionAttributeValues[":nextStatus"];
+      user.updatedAt = update.ExpressionAttributeValues[":updatedAt"];
+      records.activityLogs.push(items[1].Put.Item);
+      return {};
+    }
+    throw new Error(`Unexpected command: ${command.constructor.name}`);
+  });
+  const db = createDb(client);
+
+  const suspended = await db.users.updateAccountStatus({
+    userId: user.userId,
+    expectedStatus: "ACTIVE",
+    status: "SUSPENDED",
+    reviewedBy: "admin-1",
+  });
+  assert.equal(suspended.accountStatus, "SUSPENDED");
+  assert.equal(suspended.approvedRole, "VOLUNTEER");
+  assert.equal(records.activityLogs[1].eventType, "USER_SUSPENDED");
+
+  const reactivated = await db.users.updateAccountStatus({
+    userId: user.userId,
+    expectedStatus: "SUSPENDED",
+    status: "ACTIVE",
+    reviewedBy: "admin-1",
+  });
+  assert.equal(reactivated.accountStatus, "ACTIVE");
+  assert.equal(reactivated.approvedRole, "VOLUNTEER");
+  assert.equal(records.activityLogs[2].eventType, "USER_REACTIVATED");
+
+  assert.deepEqual(records.tasks, existingRecords.tasks);
+  assert.deepEqual(records.donations, existingRecords.donations);
+  assert.deepEqual(records.deliveryHistory, existingRecords.deliveryHistory);
+  assert.deepEqual(records.activityLogs[0], existingRecords.activityLogs[0]);
+  assert.equal(transactions.length, 2);
+  for (const items of transactions) {
+    assert.deepEqual(items.map((item) => (
+      item.Update ? item.Update.TableName : item.Put.TableName
+    )), ["Users", "ActivityLogs"]);
+  }
+});
+
+test("user account status changes reject invalid transitions", async () => {
+  const client = createMockClient(() => {
+    throw new Error("No database call is expected for an invalid transition");
+  });
+  const db = createDb(client);
+
+  for (const [expectedStatus, status] of [
+    ["ACTIVE", "ACTIVE"],
+    ["ACTIVE", "REJECTED"],
+    ["PENDING", "SUSPENDED"],
+    ["REJECTED", "ACTIVE"],
+  ]) {
+    await assert.rejects(
+      db.users.updateAccountStatus({
+        userId: "volunteer-1",
+        expectedStatus,
+        status,
+        reviewedBy: "admin-1",
+      }),
+      ValidationError
+    );
+  }
+  assert.equal(client.calls.length, 0);
+});
+
 test("task claim condition and activity log are written in one transaction", async () => {
   const task = {
     taskId: "task-1",

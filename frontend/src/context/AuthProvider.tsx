@@ -1,3 +1,4 @@
+
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import * as authClient from '../services/authClient'
 import type { User } from '../types'
@@ -7,7 +8,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null)
   const [loading, setLoading] = useState(true)
 
-  // On first load, restore this tab's session (Amplify: getCurrentUser + fetchUserAttributes).
   useEffect(() => {
     authClient.getCurrentUser()
       .then(setUser)
@@ -18,15 +18,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const value = useMemo<AuthState>(() => ({
     user,
     loading,
+
     async signIn(email, password) {
       const signedIn = await authClient.signIn(email, password)
       setUser(signedIn)
       return signedIn
     },
+
     async signUp(input) {
-      // The new account is PENDING, so it doesn't sign in until an admin approves it.
-      return authClient.signUp(input)
+      await authClient.signUp(input)
     },
+
+    async confirmSignUp(email, code) {
+      await authClient.confirmSignUp(email, code)
+    },
+
     async signOut() {
       await authClient.signOut()
       setUser(null)

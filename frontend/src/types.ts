@@ -3,7 +3,7 @@
 
 export type Role = 'ADMIN' | 'DONOR' | 'VOLUNTEER' | 'CENTRE'
 
-export type AccountStatus = 'PENDING' | 'ACTIVE' | 'REJECTED'
+export type AccountStatus = 'PENDING' | 'ACTIVE' | 'REJECTED' | 'SUSPENDED'
 export type ItemType = 'blanket' | 'jacket'
 export type BundleStatus = 'AVAILABLE' | 'CLAIMED' | 'PICKED_UP' | 'DELIVERED'
 export type ClaimStatus = 'CLAIMED' | 'PICKED_UP' | 'DELIVERED' | 'RELEASED'
@@ -80,6 +80,16 @@ export interface User {
   role: Role
   status: AccountStatus
   centreId: string | null
+  organisationName?: string
+  createdAt?: string
+  phone?: string
+  address?: string | {
+    line1?: string
+    city?: string
+    region?: string
+    postalCode?: string
+    country?: string
+  }
 }
 
 export interface Models {

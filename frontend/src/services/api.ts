@@ -1,5 +1,9 @@
 
-const API_BASE_URL = 'https://yhph8cbuwd.execute-api.ap-southeast-2.amazonaws.com'
+const FALLBACK_API_BASE_URL = 'https://yhph8cbuwd.execute-api.ap-southeast-2.amazonaws.com'
+const configuredApiBaseUrl = import.meta.env.VITE_API_BASE_URL?.trim()
+const API_BASE_URL =
+  (configuredApiBaseUrl || FALLBACK_API_BASE_URL).replace(/\/+$/, '') ||
+  FALLBACK_API_BASE_URL
 
 export async function apiRequest<T>(
   endpoint: string,
