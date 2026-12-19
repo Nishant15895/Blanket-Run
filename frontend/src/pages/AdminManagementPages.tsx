@@ -3,14 +3,17 @@ import { Search, UserCheck } from 'lucide-react'
 import { useToast } from '../context/toast'
 import {
   getAdminUserDetails,
+  listAdminDonors,
   listAdminDonations,
   listCentres,
   listUsers,
   reactivateVolunteer,
   suspendVolunteer,
+  updateAdminDonationStatus,
   updateCentreStatus,
   type AdminCentre,
   type AdminDonation,
+  type AdminDonationStatus,
 } from '../services/authClient'
 import { friendlyMessage } from '../services/errors'
 import {
@@ -64,6 +67,260 @@ export function DonorManagementPage() {
 
 export function CentreManagementPage() {
   return <AdminUserManagementPage role="CENTRE" />
+}
+
+type DonationFilter = 'ALL' | 'PENDING' | 'APPROVED' | 'REJECTED' | 'PICKUP' | 'RECEIVED'
+
+const DONATION_FILTERS: { key: DonationFilter; label: string }[] = [
+  { key: 'ALL', label: 'All' },
+  { key: 'PENDING', label: 'Pending' },
+  { key: 'APPROVED', label: 'Approved' },
+  { key: 'REJECTED', label: 'Rejected' },
+  { key: 'PICKUP', label: 'Pickup' },
+  { key: 'RECEIVED', label: 'Received' },
+]
+
+const DONATION_FILTER_STATUSES: Record<Exclude<DonationFilter, 'ALL'>, AdminDonationStatus[]> = {
+  PENDING: ['PENDING'],
+  APPROVED: ['APPROVED'],
+  REJECTED: ['REJECTED'],
+  PICKUP: ['PICKUP_ASSIGNED', 'PICKED_UP'],
+  RECEIVED: ['RECEIVED'],
+}
+
+const DONATION_STATUS_LABELS: Record<AdminDonationStatus, string> = {
+  PENDING: 'Pending review',
+  APPROVED: 'Approved',
+  PICKUP_ASSIGNED: 'Pickup assigned',
+  PICKED_UP: 'Picked up',
+  RECEIVED: 'Received',
+  REJECTED: 'Rejected',
+  CANCELLED: 'Cancelled',
+}
+
+export function DonationManagementPage() {
+  const toast = useToast()
+  const [donations, setDonations] = useState<AdminDonation[] | null>(null)
+  const [donors, setDonors] = useState<User[]>([])
+  const [centres, setCentres] = useState<AdminCentre[]>([])
+  const [filter, setFilter] = useState<DonationFilter>('ALL')
+  const [error, setError] = useState('')
+  const [retryCount, setRetryCount] = useState(0)
+  const [busyDonationId, setBusyDonationId] = useState<string | null>(null)
+
+  useEffect(() => {
+    let active = true
+    Promise.all([listAdminDonations(), listAdminDonors(), listCentres()]).then(
+      ([loadedDonations, loadedDonors, loadedCentres]) => {
+        if (!active) return
+        setDonations(loadedDonations)
+        setDonors(loadedDonors)
+        setCentres(loadedCentres)
+        setError('')
+      },
+      (loadError: unknown) => {
+        if (active) setError(friendlyMessage(loadError))
+      }
+    )
+
+    return () => {
+      active = false
+    }
+  }, [retryCount])
+
+  const visibleDonations = useMemo(() => {
+    if (!donations || filter === 'ALL') return donations ?? []
+    const statuses = DONATION_FILTER_STATUSES[filter]
+    return donations.filter((donation) => statuses.includes(donation.status))
+  }, [donations, filter])
+
+  const donorById = useMemo(
+    () => new Map(donors.map((donor) => [donor.id, donor])),
+    [donors]
+  )
+  const centreById = useMemo(
+    () => new Map(centres.map((centre) => [centre.id, centre])),
+    [centres]
+  )
+
+  async function reviewDonation(
+    donation: AdminDonation,
+    status: 'APPROVED' | 'REJECTED'
+  ) {
+    setBusyDonationId(donation.donationId)
+    try {
+      const updated = await updateAdminDonationStatus(donation.donationId, status)
+      if (updated.status !== status) {
+        throw new Error('The donation status was not updated.')
+      }
+      setDonations((current) => current?.map((item) =>
+        item.donationId === updated.donationId ? updated : item
+      ) ?? null)
+      toast.show(
+        'success',
+        status === 'APPROVED' ? 'Donation approved.' : 'Donation rejected.'
+      )
+    } catch (actionError) {
+      toast.show('error', friendlyMessage(actionError))
+    } finally {
+      setBusyDonationId(null)
+    }
+  }
+
+  function retry() {
+    setError('')
+    setRetryCount((count) => count + 1)
+  }
+
+  if (error && donations === null) return <ErrorState message={error} onRetry={retry} />
+  if (donations === null) return <LoadingState label="Loading donation management…" />
+
+  function donationCount(records: AdminDonation[], filterKey: DonationFilter) {
+    if (filterKey === 'ALL') return records.length
+    const statuses = DONATION_FILTER_STATUSES[filterKey]
+    return records.filter((donation) => statuses.includes(donation.status)).length
+  }
+
+  return (
+    <>
+      <style>{`
+        .donation-management { display:flex; flex-direction:column; gap:20px; }
+        .donation-table-wrap { overflow-x:auto; border:1px solid var(--border); border-radius:12px; background:var(--surface); }
+        .donation-table { width:100%; min-width:1120px; border-collapse:collapse; text-align:left; }
+        .donation-table th, .donation-table td { padding:13px 15px; border-bottom:1px solid var(--border); vertical-align:top; }
+        .donation-table th { color:var(--text-muted); font-size:13px; font-weight:700; }
+        .donation-table tr:last-child td { border-bottom:0; }
+        .donation-cell-details { display:block; margin-top:4px; color:var(--text-muted); font-size:13px; }
+        .donation-status { display:inline-flex; align-items:center; padding:4px 10px; border-radius:999px; font-size:13px; font-weight:700; white-space:nowrap; }
+        .donation-status-pending { background:var(--warning-bg); color:var(--warning); }
+        .donation-status-approved, .donation-status-pickup { background:var(--info-bg); color:var(--info); }
+        .donation-status-received { background:var(--success-bg); color:var(--success); }
+        .donation-status-rejected, .donation-status-cancelled { background:var(--danger-bg); color:var(--danger); }
+        .donation-review-actions { display:flex; flex-wrap:wrap; gap:8px; }
+        .donation-review-actions .reject { border-color:var(--danger); color:var(--danger); }
+      `}</style>
+
+      <div className="donation-management">
+        <header className="page-header">
+          <div>
+            <p className="eyebrow">DONATION MANAGEMENT</p>
+            <h1>Donation Management</h1>
+            <p>Review donor-submitted donations and manage their approval status.</p>
+          </div>
+        </header>
+
+        <div className="tabs" role="tablist" aria-label="Filter donations by status">
+          {DONATION_FILTERS.map((entry) => (
+            <button
+              key={entry.key}
+              type="button"
+              role="tab"
+              aria-selected={filter === entry.key}
+              className={filter === entry.key ? 'active' : ''}
+              onClick={() => setFilter(entry.key)}
+            >
+              {entry.label} <span>{donationCount(donations, entry.key)}</span>
+            </button>
+          ))}
+        </div>
+
+        {visibleDonations.length === 0 ? (
+          <EmptyState
+            title={donations.length === 0 ? 'No donations submitted' : 'No donations in this status'}
+          >
+            Donor submissions from the backend will appear here.
+          </EmptyState>
+        ) : (
+          <div className="donation-table-wrap">
+            <table className="donation-table">
+              <thead>
+                <tr>
+                  <th scope="col">Donation</th>
+                  <th scope="col">Donor</th>
+                  <th scope="col">Item</th>
+                  <th scope="col">Quantity</th>
+                  <th scope="col">Condition</th>
+                  <th scope="col">Collection centre</th>
+                  <th scope="col">Pickup address</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {visibleDonations.map((donation) => {
+                  const donor = donorById.get(donation.donorUserId)
+                  const centre = donation.preferredCentreId
+                    ? centreById.get(donation.preferredCentreId)
+                    : undefined
+                  const statusStyle = donation.status === 'PENDING'
+                    ? 'pending'
+                    : donation.status === 'APPROVED'
+                      ? 'approved'
+                      : ['PICKUP_ASSIGNED', 'PICKED_UP'].includes(donation.status)
+                        ? 'pickup'
+                        : donation.status === 'RECEIVED'
+                          ? 'received'
+                          : donation.status === 'REJECTED'
+                            ? 'rejected'
+                            : 'cancelled'
+
+                  return (
+                    <tr key={donation.donationId}>
+                      <td>
+                        <strong>{donation.donationId}</strong>
+                        <span className="donation-cell-details">{dateLabel(donation.createdAt)}</span>
+                      </td>
+                      <td>
+                        <strong>{donor?.name || 'Donor account unavailable'}</strong>
+                        <span className="donation-cell-details">{donor?.email ?? donation.donorUserId}</span>
+                      </td>
+                      <td>
+                        {donation.itemCategory.replaceAll('_', ' ')}
+                        {donation.description && (
+                          <span className="donation-cell-details">{donation.description}</span>
+                        )}
+                      </td>
+                      <td>{donation.quantity}</td>
+                      <td>{donation.condition || '—'}</td>
+                      <td>{centre?.name ?? donation.preferredCentreId ?? '—'}</td>
+                      <td>{addressLabel(donation.pickupAddress)}</td>
+                      <td>
+                        <span className={`donation-status donation-status-${statusStyle}`}>
+                          {DONATION_STATUS_LABELS[donation.status]}
+                        </span>
+                      </td>
+                      <td>
+                        {donation.status === 'PENDING' ? (
+                          <div className="donation-review-actions">
+                            <button
+                              className="btn btn-primary"
+                              type="button"
+                              disabled={busyDonationId !== null}
+                              onClick={() => void reviewDonation(donation, 'APPROVED')}
+                            >
+                              {busyDonationId === donation.donationId ? 'Updating…' : 'Approve'}
+                            </button>
+                            <button
+                              className="btn btn-secondary reject"
+                              type="button"
+                              disabled={busyDonationId !== null}
+                              onClick={() => void reviewDonation(donation, 'REJECTED')}
+                            >
+                              {busyDonationId === donation.donationId ? 'Updating…' : 'Reject'}
+                            </button>
+                          </div>
+                        ) : '—'}
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </>
+  )
 }
 
 function AdminUserManagementPage({ role }: { role: ManagedRole }) {
