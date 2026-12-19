@@ -1,5 +1,6 @@
 
 import { useEffect, useMemo, useState, type FormEvent } from 'react'
+import { CheckCircle2 } from 'lucide-react'
 import { apiRequest } from '../services/api'
 
 type DonationStatus =
@@ -59,6 +60,16 @@ const statusLabels: Record<DonationStatus, string> = {
   RECEIVED: 'Received',
   REJECTED: 'Rejected',
   CANCELLED: 'Cancelled',
+}
+
+const statusStyles: Record<DonationStatus, string> = {
+  PENDING: 'pending',
+  APPROVED: 'approved',
+  PICKUP_ASSIGNED: 'pickup',
+  PICKED_UP: 'pickup',
+  RECEIVED: 'received',
+  REJECTED: 'rejected',
+  CANCELLED: 'cancelled',
 }
 
 function addressText(address: Donation['pickupAddress']) {
@@ -239,9 +250,15 @@ export default function DashboardPage() {
         .donor-list { display:grid; gap:14px; }
         .donation-top { display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap; }
         .donation-meta { display:flex; gap:16px; flex-wrap:wrap; font-size:13px; opacity:.75; margin-top:12px; }
-        .donor-status { display:inline-block; padding:5px 10px; border-radius:20px; font-size:12px; font-weight:700; background:var(--surface-secondary, #eee); }
-        .donor-message { padding:12px 14px; border-radius:8px; margin:12px 0; background:var(--surface-secondary, #eee); }
-        .donor-error { color:#b42318; }
+        .donor-status { display:inline-flex; align-items:center; padding:5px 10px; border:1px solid transparent; border-radius:20px; font-size:12px; font-weight:700; }
+        .donor-dashboard .donor-status-pending { background-color:#5a3b0b; border-color:#95651a; color:#ffe0a3; opacity:1; }
+        .donor-dashboard .donor-status-approved, .donor-dashboard .donor-status-pickup { background-color:#183a54; border-color:#315f80; color:#c4e6ff; opacity:1; }
+        .donor-dashboard .donor-status-received { background-color:#173b2a; border-color:#2d7549; color:#b6efc8; opacity:1; }
+        .donor-dashboard .donor-status-rejected, .donor-dashboard .donor-status-cancelled { background-color:#4a211d; border-color:#843c33; color:#ffc2b8; opacity:1; }
+        .donor-message { display:flex; align-items:flex-start; gap:10px; padding:12px 14px; border:1px solid var(--border); border-radius:10px; margin:12px 0; background:var(--surface-2); color:var(--text); }
+        .donor-success { border-color:var(--success); background:var(--success-bg); color:var(--success); }
+        .donor-success svg { flex:0 0 auto; margin-top:1px; color:var(--success); }
+        .donor-error { border-color:var(--danger); background:var(--danger-bg); color:var(--danger); }
         .donor-muted { opacity:.7; }
         @media(max-width:760px) { .donor-stats { grid-template-columns:repeat(2,minmax(0,1fr)); } }
         @media(max-width:520px) { .donor-form { grid-template-columns:1fr; } .donor-field.full { grid-column:auto; } }
@@ -268,7 +285,12 @@ export default function DashboardPage() {
       </header>
 
       {error && <div className="donor-message donor-error">{error}</div>}
-      {message && <div className="donor-message">{message}</div>}
+      {message && (
+        <div className="donor-message donor-success" role="status" aria-live="polite">
+          <CheckCircle2 size={18} aria-hidden="true" />
+          <span>{message}</span>
+        </div>
+      )}
 
       <section className="donor-stats">
         <div className="donor-stat">
@@ -430,7 +452,7 @@ export default function DashboardPage() {
                       Donation ID: {donation.donationId}
                     </p>
                   </div>
-                  <span className="donor-status">
+                  <span className={`donor-status donor-status-${statusStyles[donation.status]}`}>
                     {statusLabels[donation.status] ?? donation.status}
                   </span>
                 </div>
