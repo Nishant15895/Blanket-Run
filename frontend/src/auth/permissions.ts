@@ -2,6 +2,7 @@
   ClipboardList,
   HeartHandshake,
   LayoutDashboard,
+  Package,
   Route,
   Users,
   Warehouse,
@@ -18,6 +19,7 @@ export interface AppPage {
 
 export const APP_PAGES: AppPage[] = [
   { path: '/admin', label: 'Admin Dashboard', icon: LayoutDashboard, roles: ['ADMIN'] },
+  { path: '/admin/donations', label: 'Donation Management', icon: Package, roles: ['ADMIN'] },
   { path: '/admin/volunteers', label: 'Volunteer Management', icon: Users, roles: ['ADMIN'] },
   { path: '/admin/donors', label: 'Donor Management', icon: HeartHandshake, roles: ['ADMIN'] },
   { path: '/admin/centres', label: 'Centre Management', icon: Warehouse, roles: ['ADMIN'] },

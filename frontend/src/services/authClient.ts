@@ -213,6 +213,10 @@ export async function listUsers(): Promise<User[]> {
   return (await listAllPages<ApiUser>('/admin/users')).map(normalizeUser)
 }
 
+export async function listAdminDonors(): Promise<User[]> {
+  return (await listAllPages<ApiUser>('/admin/users?role=DONOR')).map(normalizeUser)
+}
+
 export async function getAdminUserDetails(userId: string): Promise<User> {
   const result = await apiRequest<ApiResponse<ApiUser>>(
     `/admin/users/${encodeURIComponent(userId)}`
@@ -249,17 +253,49 @@ export function reactivateVolunteer(userId: string): Promise<User> {
   return updateVolunteerAccount(userId, 'reactivate')
 }
 
+export type AdminDonationStatus =
+  | 'PENDING'
+  | 'APPROVED'
+  | 'PICKUP_ASSIGNED'
+  | 'PICKED_UP'
+  | 'RECEIVED'
+  | 'REJECTED'
+  | 'CANCELLED'
+
 export interface AdminDonation {
   donationId: string
   donorUserId: string
   itemCategory: string
   quantity: number
-  status: string
+  condition?: string
+  description?: string
+  pickupAddress?: User['address']
+  preferredCentreId?: string
+  status: AdminDonationStatus
   createdAt: string
 }
 
 export function listAdminDonations(): Promise<AdminDonation[]> {
   return listAllPages<AdminDonation>('/admin/donations')
+}
+
+export async function updateAdminDonationStatus(
+  donationId: string,
+  status: 'APPROVED' | 'REJECTED'
+): Promise<AdminDonation> {
+  const result = await apiRequest<ApiResponse<AdminDonation>>(
+    `/admin/donations/${encodeURIComponent(donationId)}/status`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ status }),
+    }
+  )
+
+  if (!result.data) {
+    throw new Error(result.message || 'The donation status was not updated.')
+  }
+
+  return result.data
 }
 
 // Fetch registration requests specifically for the Waiting tab.

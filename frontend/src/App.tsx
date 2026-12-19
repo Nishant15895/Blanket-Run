@@ -21,6 +21,7 @@ import CentreProfilePage from './pages/CentreProfilePage'
 import AdminPage from './pages/AdminPage'
 import {
   CentreManagementPage,
+  DonationManagementPage,
   DonorManagementPage,
   VolunteerManagementPage,
 } from './pages/AdminManagementPages'
@@ -34,6 +35,7 @@ const PAGE_COMPONENTS: Record<string, () => ReactNode> = {
   '/board': PickupBoardPage,
   '/route': MyRoutePage,
   '/admin': AdminPage,
+  '/admin/donations': DonationManagementPage,
   '/admin/volunteers': VolunteerManagementPage,
   '/admin/donors': DonorManagementPage,
   '/admin/centres': CentreManagementPage,
