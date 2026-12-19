@@ -67,6 +67,8 @@ On AWS Lambda, session cookies are emitted with `SameSite=None; Secure; HttpOnly
 | `GET /admin/inventory?centreId=...&itemCategory=...` | View inventory through the approved inventory-list GSI. |
 | `GET /admin/requests?status=SUBMITTED` | View shelter requests; omitting status queries all request status partitions. |
 | `PATCH /admin/requests/{requestId}/status` | Apply an allowed non-allocation status transition. Approval/fulfilment must use coordinated inventory/task operations. |
+| `GET /admin/tasks?status=...` | View task records and lifecycle timestamps for one supported task status. |
+| `GET /admin/tasks/discrepancies` | Review reported donation-receipt discrepancies, including completed tasks that retain an open issue. |
 | `GET /admin/activity` | Read the activity feed. |
 | `GET /admin/activity/{targetType}/{targetId}` | Read a target record's activity history. |
 
@@ -80,7 +82,11 @@ Collection-centre workflows require an ACTIVE `CENTRE` user with `centreId` assi
 | `POST /centre/profile` | ACTIVE CENTRE user without a centre assignment | Submit one physical centre profile using `name`, structured `address`, `contact` string/map, and optional `latitude`/`longitude`. The authenticated user is recorded as `managerUserId` and linked through `Users.centreId`. New profiles have `INACTIVE` status and must be activated by an administrator before centre operations or donor listing. |
 | `GET /centre/donations?status=PICKUP_ASSIGNED` | Assigned centre | List donations for the centre and requested status. |
 | `POST /centre/donations/{donationId}/pickup-task` | Assigned centre | Make an already APPROVED donation available for pickup. Creates the OPEN task and moves the donation to `PICKUP_ASSIGNED` atomically. |
-| `POST /centre/donations/{donationId}/receive` | Assigned centre | Confirm receipt with `{ "actualReceivedQty": 3 }`. |
+| `GET /centre/pickup-tasks?status=AWAITING_CENTRE_CONFIRMATION` | Assigned centre | List delivered donation pickups awaiting the manager's confirmation, with donation and volunteer details. `status=COMPLETED` returns recent confirmed pickups. |
+| `GET /centre/notifications` | Assigned centre | Read persisted in-app activity notifications for donations picked up and on the way to this centre. |
+| `POST /centre/pickup-tasks/{taskId}/confirm-receipt` | Assigned centre | Confirm receipt with `{ "actualReceivedQty": 3 }`. Updates task, donation and inventory atomically; the quantity must match the donation. |
+| `POST /centre/pickup-tasks/{taskId}/report-discrepancy` | Assigned centre | Record `{ "actualReceivedQty": 2, "description": "One item was missing" }` for administrator review without completing the task. |
+| `POST /centre/donations/{donationId}/receive` | Assigned centre | Legacy receipt path. New pickup tasks are routed through the coordinated task/donation/inventory confirmation; a picked-up but not-yet-delivered task cannot be received. |
 | `GET /centre/inventory` | Assigned centre | List the centre's inventory. |
 | `POST /centre/inventory` | Assigned centre | Create an inventory item. |
 | `PATCH /centre/inventory/{itemCategory}` | Assigned centre | Apply `{ "delta": 5 }` to available quantity with a conditional write. |
@@ -98,10 +104,10 @@ Collection-centre workflows require an ACTIVE `CENTRE` user with `centreId` assi
 | Method and path | Purpose |
 |---|---|
 | `GET /volunteer/tasks/available` | List OPEN tasks. |
-| `GET /volunteer/tasks/assigned` | List the caller's CLAIMED and IN_PROGRESS tasks. |
+| `GET /volunteer/tasks/assigned` | List the caller's CLAIMED, IN_PROGRESS, PICKED_UP, and AWAITING_CENTRE_CONFIRMATION tasks. |
 | `GET /volunteer/tasks/history` | List the caller's completed tasks. |
 | `POST /volunteer/tasks/{taskId}/claim` | Claim an OPEN task using a conditional transaction. |
-| `PATCH /volunteer/tasks/{taskId}/status` | Set `IN_PROGRESS`, `COMPLETED`, or `CANCELLED`; pickup and delivery completion/cancellation use coordinated transactions. |
+| `PATCH /volunteer/tasks/{taskId}/status` | For `DONATION_PICKUP`, accept `PICKED_UP` (confirm collection) and `AWAITING_CENTRE_CONFIRMATION` (mark delivered); volunteers cannot set `COMPLETED`. For `DONATION_DELIVERY`, retain `IN_PROGRESS` and `COMPLETED`. Pickup, delivery, cancellation, and centre receipt are validated and transactionally coordinated. |
 
 ## Frontend integration boundary
 

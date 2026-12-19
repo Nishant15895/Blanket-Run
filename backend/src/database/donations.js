@@ -255,16 +255,18 @@ function createDonationsRepository(dependencies) {
       "#statusCreatedAt": "statusCreatedAt",
       "#updatedAt": "updatedAt",
       "#donationId": "donationId",
+      "#pickupTaskId": "pickupTaskId",
     };
     const updateValues = {
       ":status": "PICKUP_ASSIGNED",
       ":statusCreatedAt": compositeStatusKey("PICKUP_ASSIGNED", current.createdAt, current.donationId),
       ":updatedAt": createdAt,
+      ":pickupTaskId": taskId,
       ":expectedStatus": expectedStatus,
       ":expectedPreferredCentreId": current.preferredCentreId,
       ":expectedStatusCreatedAt": current.statusCreatedAt,
     };
-    let updateExpression = "SET #status = :status, #statusCreatedAt = :statusCreatedAt, #updatedAt = :updatedAt";
+    let updateExpression = "SET #status = :status, #statusCreatedAt = :statusCreatedAt, #pickupTaskId = :pickupTaskId, #updatedAt = :updatedAt";
     for (const [field, value] of Object.entries(validatedChanges)) {
       const nameKey = `#${field}`;
       const valueKey = `:${field}`;

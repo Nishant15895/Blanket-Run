@@ -275,6 +275,155 @@ export interface AdminDonation {
   createdAt: string
 }
 
+export type PickupTaskStatus =
+  | 'OPEN'
+  | 'CLAIMED'
+  | 'IN_PROGRESS'
+  | 'PICKED_UP'
+  | 'AWAITING_CENTRE_CONFIRMATION'
+  | 'COMPLETED'
+  | 'CANCELLED'
+
+export interface PickupTaskRecord {
+  taskId: string
+  taskType: 'DONATION_PICKUP' | 'DONATION_DELIVERY'
+  relatedRecordId: string
+  centreId: string
+  status: PickupTaskStatus
+  volunteerUserId?: string
+  quantity?: number
+  locations?: Record<string, unknown>
+  pickedUpAt?: string
+  pickedUpByUserId?: string
+  deliveredAt?: string
+  deliveredByUserId?: string
+  receivedAt?: string
+  receivedByUserId?: string
+  discrepancy?: {
+    description: string
+    expectedQty: number
+    actualReceivedQty: number
+    reportedAt: string
+    reportedByUserId: string
+    status: 'OPEN'
+  }
+  createdAt: string
+  updatedAt: string
+}
+
+export interface CentrePickupQueueItem {
+  task: PickupTaskRecord
+  donation: {
+    donationId: string
+    itemCategory: string
+    quantity: number
+    condition?: string
+    description?: string
+    pickupAddress?: User['address']
+    preferredCentreId: string
+    status: AdminDonationStatus
+    createdAt: string
+    actualReceivedQty?: number
+  } | null
+  volunteer: {
+    userId: string
+    fullName: string
+    phone?: string
+  } | null
+}
+
+export interface CentrePickupNotification {
+  logId: string
+  eventType: string
+  summary: string
+  createdAt: string
+  details?: Record<string, unknown>
+}
+
+export async function listCentrePickupTasks(
+  status: 'AWAITING_CENTRE_CONFIRMATION' | 'COMPLETED'
+): Promise<CentrePickupQueueItem[]> {
+  return listAllPages<CentrePickupQueueItem>(
+    `/centre/pickup-tasks?status=${encodeURIComponent(status)}`
+  )
+}
+
+export async function listRecentCentrePickupTasks(): Promise<CentrePickupQueueItem[]> {
+  const items: CentrePickupQueueItem[] = []
+  const seenCursors = new Set<string>()
+  let cursor: string | undefined
+
+  do {
+    const cursorQuery = cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''
+    const result = await apiRequest<ApiResponse<{
+      items: CentrePickupQueueItem[]
+      nextCursor?: string | null
+    }>>(`/centre/pickup-tasks?status=COMPLETED&limit=10${cursorQuery}`)
+
+    if (!result.data || !Array.isArray(result.data.items)) {
+      throw new Error(result.message || 'The centre pickup history response was invalid.')
+    }
+
+    items.push(...result.data.items)
+    cursor = result.data.nextCursor ?? undefined
+    if (cursor && seenCursors.has(cursor)) {
+      throw new Error('The centre pickup history returned a repeated pagination cursor.')
+    }
+    if (cursor) seenCursors.add(cursor)
+  } while (cursor && items.length < 10)
+
+  return items.slice(0, 10)
+}
+
+export async function listCentrePickupNotifications(): Promise<CentrePickupNotification[]> {
+  const result = await apiRequest<ApiResponse<{
+    items: CentrePickupNotification[]
+    nextCursor?: string | null
+  }>>('/centre/notifications?limit=20')
+
+  if (!result.data || !Array.isArray(result.data.items)) {
+    throw new Error(result.message || 'The centre notification response was invalid.')
+  }
+  return result.data.items
+}
+
+export async function confirmCentrePickupReceipt(
+  taskId: string,
+  actualReceivedQty: number
+): Promise<void> {
+  const result = await apiRequest<ApiResponse<unknown>>(
+    `/centre/pickup-tasks/${encodeURIComponent(taskId)}/confirm-receipt`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ actualReceivedQty }),
+    }
+  )
+  if (!result.data) {
+    throw new Error(result.message || 'Receipt confirmation was not returned.')
+  }
+}
+
+export async function reportCentrePickupDiscrepancy(
+  taskId: string,
+  input: { actualReceivedQty: number; description: string }
+): Promise<PickupTaskRecord> {
+  const result = await apiRequest<ApiResponse<PickupTaskRecord>>(
+    `/centre/pickup-tasks/${encodeURIComponent(taskId)}/report-discrepancy`,
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }
+  )
+  if (!result.data) {
+    throw new Error(result.message || 'The discrepancy was not returned.')
+  }
+  return result.data
+}
+
+export function listAdminPickupDiscrepancies(): Promise<PickupTaskRecord[]> {
+  return listAllPages<PickupTaskRecord>('/admin/tasks/discrepancies')
+}
+
 export function listAdminDonations(): Promise<AdminDonation[]> {
   return listAllPages<AdminDonation>('/admin/donations')
 }

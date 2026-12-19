@@ -1,5 +1,6 @@
 "use strict";
 
+const { ValidationError } = require("../../database/errors");
 const { ForbiddenError, HttpError } = require("../../utils/errors");
 const { actorFrom } = require("../../auth/authenticate");
 const { encodeCursor, readPage } = require("../../utils/http");
@@ -11,6 +12,9 @@ async function getActiveCentre(database, identity) {
   const centre = await database.centres.getCentre(centreId);
   if (!centre || centre.status !== "ACTIVE") {
     throw new ForbiddenError("The assigned collection centre is not active");
+  }
+  if (centre.managerUserId && centre.managerUserId !== identity.user.userId) {
+    throw new ForbiddenError("This account is not the manager assigned to this collection centre");
   }
   return centre;
 }
@@ -59,6 +63,103 @@ function createInventoryRoutes({ database }) {
       },
     },
     {
+      method: "GET",
+      pattern: "/centre/pickup-tasks",
+      roles: ["CENTRE"],
+      run: async ({ event, identity }) => {
+        const centre = await getActiveCentre(database, identity);
+        const query = event.queryStringParameters || {};
+        const status = query.status || "AWAITING_CENTRE_CONFIRMATION";
+        if (!["AWAITING_CENTRE_CONFIRMATION", "COMPLETED"].includes(status)) {
+          throw new ValidationError("status must be AWAITING_CENTRE_CONFIRMATION or COMPLETED");
+        }
+        const page = await database.tasks.listByCentreStatus({
+          centreId: centre.centreId,
+          status,
+          taskType: "DONATION_PICKUP",
+          ...readPage(event),
+        });
+        const items = await Promise.all(page.items.map(async (task) => {
+          const [donation, volunteer] = await Promise.all([
+            database.donations.getDonation(task.relatedRecordId),
+            task.volunteerUserId
+              ? database.users.getUser(task.volunteerUserId)
+              : Promise.resolve(null),
+          ]);
+          return {
+            task,
+            donation: donation && {
+              donationId: donation.donationId,
+              itemCategory: donation.itemCategory,
+              quantity: donation.quantity,
+              condition: donation.condition,
+              description: donation.description,
+              pickupAddress: donation.pickupAddress,
+              preferredCentreId: donation.preferredCentreId,
+              status: donation.status,
+              createdAt: donation.createdAt,
+              actualReceivedQty: donation.actualReceivedQty,
+            },
+            volunteer: volunteer && {
+              userId: volunteer.userId,
+              fullName: volunteer.fullName,
+              phone: volunteer.phone,
+            },
+          };
+        }));
+        return { data: pageResult({ ...page, items }) };
+      },
+    },
+    {
+      method: "GET",
+      pattern: "/centre/notifications",
+      roles: ["CENTRE"],
+      run: async ({ event, identity }) => {
+        const centre = await getActiveCentre(database, identity);
+        return {
+          data: pageResult(await database.activityLogs.listByTarget({
+            targetKey: `CENTRE_NOTIFICATION#${centre.centreId}`,
+            ...readPage(event),
+          })),
+        };
+      },
+    },
+    {
+      method: "POST",
+      pattern: "/centre/pickup-tasks/:taskId/confirm-receipt",
+      roles: ["CENTRE"],
+      run: async ({ body, params, identity }) => {
+        const centre = await getActiveCentre(database, identity);
+        return {
+          data: await database.tasks.confirmDonationReceipt({
+            taskId: params.taskId,
+            centreId: centre.centreId,
+            actualReceivedQty: body.actualReceivedQty,
+            actor: actorFrom(identity),
+          }),
+          message: "Donation receipt confirmed",
+        };
+      },
+    },
+    {
+      method: "POST",
+      pattern: "/centre/pickup-tasks/:taskId/report-discrepancy",
+      roles: ["CENTRE"],
+      run: async ({ body, params, identity }) => {
+        const centre = await getActiveCentre(database, identity);
+        return {
+          data: await database.tasks.reportDonationDiscrepancy({
+            taskId: params.taskId,
+            centreId: centre.centreId,
+            actualReceivedQty: body.actualReceivedQty,
+            description: body.description,
+            actor: actorFrom(identity),
+          }),
+          message: "Discrepancy recorded for administrator review",
+        };
+      },
+    },
+    {
       method: "POST",
       pattern: "/centre/donations/:donationId/pickup-task",
       roles: ["CENTRE"],
@@ -85,6 +186,35 @@ function createInventoryRoutes({ database }) {
         const donation = await database.donations.getDonation(params.donationId);
         if (!donation || donation.preferredCentreId !== centre.centreId) {
           throw new HttpError(404, "Donation not found");
+        }
+        const pickupTask = donation.pickupTaskId
+          ? await database.tasks.getTask(donation.pickupTaskId)
+          : await database.tasks.findDonationPickupTask({
+            centreId: centre.centreId,
+            donationId: donation.donationId,
+            statuses: ["PICKED_UP", "AWAITING_CENTRE_CONFIRMATION"],
+          });
+        if (
+          pickupTask
+          && (pickupTask.taskType !== "DONATION_PICKUP"
+            || pickupTask.relatedRecordId !== donation.donationId
+            || pickupTask.centreId !== centre.centreId)
+        ) {
+          throw new HttpError(409, "The donation pickup task does not belong to this centre");
+        }
+        if (pickupTask?.status === "PICKED_UP") {
+          throw new HttpError(409, "The volunteer must mark the donation delivered before receipt confirmation");
+        }
+        if (pickupTask?.status === "AWAITING_CENTRE_CONFIRMATION") {
+          return {
+            data: await database.tasks.confirmDonationReceipt({
+              taskId: pickupTask.taskId,
+              centreId: centre.centreId,
+              actualReceivedQty: body.actualReceivedQty,
+              actor: actorFrom(identity),
+            }),
+            message: "Donation receipt confirmed",
+          };
         }
         return {
           data: await database.donations.confirmReceived({

@@ -8,17 +8,28 @@ const {
   makeActivityLog,
   queryPage,
   requireEnum,
+  requireNonNegativeInteger,
   requirePositiveInteger,
   requireString,
   sendTransactionOrConflict,
 } = require("./shared");
 const { ConflictError, NotFoundError, ValidationError } = require("./errors");
 
-const TASK_STATUSES = Object.freeze(["OPEN", "CLAIMED", "IN_PROGRESS", "COMPLETED", "CANCELLED"]);
+const TASK_STATUSES = Object.freeze([
+  "OPEN",
+  "CLAIMED",
+  "IN_PROGRESS",
+  "PICKED_UP",
+  "AWAITING_CENTRE_CONFIRMATION",
+  "COMPLETED",
+  "CANCELLED",
+]);
 const TASK_TRANSITIONS = Object.freeze({
   OPEN: ["CANCELLED"],
-  CLAIMED: ["IN_PROGRESS", "CANCELLED"],
+  CLAIMED: ["IN_PROGRESS", "PICKED_UP", "CANCELLED"],
   IN_PROGRESS: ["COMPLETED", "CANCELLED"],
+  PICKED_UP: ["AWAITING_CENTRE_CONFIRMATION"],
+  AWAITING_CENTRE_CONFIRMATION: ["COMPLETED"],
   COMPLETED: [],
   CANCELLED: [],
 });
@@ -88,6 +99,22 @@ function createTasksRepository(dependencies) {
     }, { limit, nextKey });
   }
 
+  async function hydrateTaskPage(page) {
+    const items = await Promise.all(page.items.map((item) => getTask(item.taskId)));
+    return { ...page, items: items.filter(Boolean) };
+  }
+
+  async function listDetailedByStatus({ status, limit, nextKey, taskType }) {
+    const page = await listByStatus({ status, limit, nextKey });
+    const hydrated = await hydrateTaskPage(page);
+    if (!taskType) return hydrated;
+    requireEnum(taskType, "taskType", ["DONATION_PICKUP", "DONATION_DELIVERY"]);
+    return {
+      ...hydrated,
+      items: hydrated.items.filter((task) => task.taskType === taskType),
+    };
+  }
+
   async function listByVolunteer({ volunteerUserId, status, limit, nextKey }) {
     const params = {
       TableName: tableName,
@@ -103,12 +130,12 @@ function createTasksRepository(dependencies) {
       params.ExpressionAttributeNames["#statusCreatedAt"] = "statusCreatedAt";
       params.ExpressionAttributeValues[":statusPrefix"] = `${status}#`;
     }
-    return queryPage(client, params, { limit, nextKey });
+    return hydrateTaskPage(await queryPage(client, params, { limit, nextKey }));
   }
 
-  async function listByCentreStatus({ centreId, status, limit, nextKey }) {
+  async function listByCentreStatus({ centreId, status, limit, nextKey, taskType }) {
     requireEnum(status, "status", TASK_STATUSES);
-    return queryPage(client, {
+    const params = {
       TableName: tableName,
       IndexName: "centre-status-created-index",
       KeyConditionExpression: "#centreId = :centreId AND begins_with(#statusCreatedAt, :statusPrefix)",
@@ -118,7 +145,47 @@ function createTasksRepository(dependencies) {
         ":statusPrefix": `${status}#`,
       },
       ScanIndexForward: false,
-    }, { limit, nextKey });
+    };
+    if (taskType !== undefined) {
+      requireEnum(taskType, "taskType", ["DONATION_PICKUP", "DONATION_DELIVERY"]);
+      params.FilterExpression = "#taskType = :taskType";
+      params.ExpressionAttributeNames["#taskType"] = "taskType";
+      params.ExpressionAttributeValues[":taskType"] = taskType;
+    }
+    return hydrateTaskPage(await queryPage(client, params, { limit, nextKey }));
+  }
+
+  async function findDonationPickupTask({ centreId, donationId, statuses }) {
+    const keyCentreId = requireString(centreId, "centreId");
+    const relatedRecordId = requireString(donationId, "donationId");
+    for (const status of statuses) {
+      requireEnum(status, "status", TASK_STATUSES);
+      let nextKey;
+      do {
+        const page = await queryPage(client, {
+          TableName: tableName,
+          IndexName: "centre-status-created-index",
+          KeyConditionExpression: "#centreId = :centreId AND begins_with(#statusCreatedAt, :statusPrefix)",
+          FilterExpression: "#taskType = :taskType AND #relatedRecordId = :relatedRecordId",
+          ExpressionAttributeNames: {
+            "#centreId": "centreId",
+            "#statusCreatedAt": "statusCreatedAt",
+            "#taskType": "taskType",
+            "#relatedRecordId": "relatedRecordId",
+          },
+          ExpressionAttributeValues: {
+            ":centreId": keyCentreId,
+            ":statusPrefix": `${status}#`,
+            ":taskType": "DONATION_PICKUP",
+            ":relatedRecordId": relatedRecordId,
+          },
+          ScanIndexForward: false,
+        }, { limit: 100, nextKey });
+        if (page.items.length > 0) return getTask(page.items[0].taskId);
+        nextKey = page.nextKey;
+      } while (nextKey);
+    }
+    return null;
   }
 
   async function claimTask({ taskId, volunteerUserId, actor }) {
@@ -170,19 +237,24 @@ function createTasksRepository(dependencies) {
     return getTask(current.taskId);
   }
 
-  async function completeDonationPickup({ taskId, actor }) {
+  function requireAssignedVolunteer(task, actor, status) {
+    if (
+      task.status !== status
+      || !actor
+      || actor.actorRole !== "VOLUNTEER"
+      || actor.actorUserId !== task.volunteerUserId
+    ) {
+      throw new ConflictError("Only the assigned volunteer can update this pickup task at its current status");
+    }
+  }
+
+  async function confirmDonationPickup({ taskId, actor }) {
     const currentTask = await getTask(taskId);
     if (!currentTask) throw new NotFoundError("Task not found");
     if (currentTask.taskType !== "DONATION_PICKUP") {
-      throw new ValidationError("This completion operation only supports donation pickup tasks");
+      throw new ValidationError("This pickup confirmation only supports donation pickup tasks");
     }
-
-    if (currentTask.status !== "IN_PROGRESS") {
-      throw new ConflictError("Only in-progress pickup tasks can be completed");
-    }
-    if (!actor || actor.actorRole !== "VOLUNTEER" || actor.actorUserId !== currentTask.volunteerUserId) {
-      throw new ValidationError("Only the assigned volunteer can complete this pickup task");
-    }
+    requireAssignedVolunteer(currentTask, actor, "CLAIMED");
 
     const donation = await getByKey(client, tables.donations, { donationId: currentTask.relatedRecordId });
     if (!donation) throw new NotFoundError("Related donation not found");
@@ -193,10 +265,10 @@ function createTasksRepository(dependencies) {
     const updatedAt = isoTimestamp(now);
     const taskActivity = makeActivityLog({
       ...actor,
-      eventType: "TASK_COMPLETED",
+      eventType: "TASK_PICKED_UP",
       targetType: "TASK",
       targetId: currentTask.taskId,
-      summary: "Donation pickup task completed",
+      summary: "Volunteer confirmed donation pickup",
       details: { donationId: donation.donationId },
     }, dependencies);
     const donationActivity = makeActivityLog({
@@ -207,26 +279,41 @@ function createTasksRepository(dependencies) {
       summary: "Donation picked up by volunteer",
       details: { taskId: currentTask.taskId },
     }, dependencies);
+    const centreNotification = makeActivityLog({
+      ...actor,
+      eventType: "DONATION_ON_THE_WAY",
+      targetType: "CENTRE_NOTIFICATION",
+      targetId: currentTask.centreId,
+      summary: "A volunteer picked up a donation and is bringing it to your centre",
+      details: {
+        taskId: currentTask.taskId,
+        donationId: donation.donationId,
+        volunteerUserId: actor.actorUserId,
+      },
+    }, dependencies);
 
     await sendTransactionOrConflict(client, [
       {
         Update: {
           TableName: tableName,
           Key: { taskId: currentTask.taskId },
-          UpdateExpression: "SET #status = :completed, #statusCreatedAt = :taskStatusCreatedAt, #completedAt = :updatedAt, #updatedAt = :updatedAt",
-          ConditionExpression: "#status = :inProgress AND #volunteerUserId = :volunteerUserId AND #statusCreatedAt = :expectedTaskStatusCreatedAt",
+          UpdateExpression: "SET #status = :pickedUp, #statusCreatedAt = :taskStatusCreatedAt, #pickedUpAt = :updatedAt, #pickedUpByUserId = :volunteerUserId, #updatedAt = :updatedAt",
+          ConditionExpression: "#status = :claimed AND #taskType = :donationPickup AND #volunteerUserId = :volunteerUserId AND #statusCreatedAt = :expectedTaskStatusCreatedAt",
           ExpressionAttributeNames: {
             "#status": "status",
+            "#taskType": "taskType",
             "#statusCreatedAt": "statusCreatedAt",
-            "#completedAt": "completedAt",
+            "#pickedUpAt": "pickedUpAt",
+            "#pickedUpByUserId": "pickedUpByUserId",
             "#updatedAt": "updatedAt",
             "#volunteerUserId": "volunteerUserId",
           },
           ExpressionAttributeValues: {
-            ":completed": "COMPLETED",
-            ":inProgress": "IN_PROGRESS",
+            ":pickedUp": "PICKED_UP",
+            ":claimed": "CLAIMED",
+            ":donationPickup": "DONATION_PICKUP",
             ":volunteerUserId": actor.actorUserId,
-            ":taskStatusCreatedAt": compositeStatusKey("COMPLETED", currentTask.createdAt, currentTask.taskId),
+            ":taskStatusCreatedAt": compositeStatusKey("PICKED_UP", currentTask.createdAt, currentTask.taskId),
             ":expectedTaskStatusCreatedAt": currentTask.statusCreatedAt,
             ":updatedAt": updatedAt,
           },
@@ -254,12 +341,331 @@ function createTasksRepository(dependencies) {
       },
       activityPut(tables.activityLogs, taskActivity),
       activityPut(tables.activityLogs, donationActivity),
-    ], "Task or donation changed before pickup completion");
+      activityPut(tables.activityLogs, centreNotification),
+    ], "Task or donation changed before pickup confirmation");
 
     return {
       task: await getTask(currentTask.taskId),
       donation: await getByKey(client, tables.donations, { donationId: donation.donationId }),
     };
+  }
+
+  async function markDonationDelivered({ taskId, actor }) {
+    const task = await getTask(taskId);
+    if (!task) throw new NotFoundError("Task not found");
+    if (task.taskType !== "DONATION_PICKUP") {
+      throw new ValidationError("This delivery confirmation only supports donation pickup tasks");
+    }
+    requireAssignedVolunteer(task, actor, "PICKED_UP");
+
+    const donation = await getByKey(client, tables.donations, { donationId: task.relatedRecordId });
+    if (!donation) throw new NotFoundError("Related donation not found");
+    if (donation.status !== "PICKED_UP") {
+      throw new ConflictError("Donation is not in the picked-up status");
+    }
+
+    const updatedAt = isoTimestamp(now);
+    const taskActivity = makeActivityLog({
+      ...actor,
+      eventType: "DONATION_DELIVERED_TO_CENTRE",
+      targetType: "TASK",
+      targetId: task.taskId,
+      summary: "Volunteer delivered the donation to its assigned centre",
+      details: { donationId: donation.donationId, centreId: task.centreId },
+    }, dependencies);
+    await sendTransactionOrConflict(client, [
+      {
+        Update: {
+          TableName: tableName,
+          Key: { taskId: task.taskId },
+          UpdateExpression: "SET #status = :awaiting, #statusCreatedAt = :nextTaskKey, #deliveredAt = :updatedAt, #deliveredByUserId = :volunteerUserId, #updatedAt = :updatedAt",
+          ConditionExpression: "#status = :pickedUp AND #taskType = :donationPickup AND #volunteerUserId = :volunteerUserId AND #statusCreatedAt = :expectedTaskKey",
+          ExpressionAttributeNames: {
+            "#status": "status",
+            "#taskType": "taskType",
+            "#statusCreatedAt": "statusCreatedAt",
+            "#deliveredAt": "deliveredAt",
+            "#deliveredByUserId": "deliveredByUserId",
+            "#updatedAt": "updatedAt",
+            "#volunteerUserId": "volunteerUserId",
+          },
+          ExpressionAttributeValues: {
+            ":awaiting": "AWAITING_CENTRE_CONFIRMATION",
+            ":pickedUp": "PICKED_UP",
+            ":donationPickup": "DONATION_PICKUP",
+            ":volunteerUserId": actor.actorUserId,
+            ":nextTaskKey": compositeStatusKey("AWAITING_CENTRE_CONFIRMATION", task.createdAt, task.taskId),
+            ":expectedTaskKey": task.statusCreatedAt,
+            ":updatedAt": updatedAt,
+          },
+        },
+      },
+      activityPut(tables.activityLogs, taskActivity),
+    ], "Pickup task changed before delivery confirmation");
+
+    return {
+      task: await getTask(task.taskId),
+      donation: await getByKey(client, tables.donations, { donationId: donation.donationId }),
+    };
+  }
+
+  async function confirmDonationReceipt({
+    taskId,
+    centreId,
+    actualReceivedQty,
+    actor,
+  }) {
+    if (!actor || actor.actorRole !== "CENTRE") {
+      throw new ValidationError("Only a centre manager can confirm donation receipt");
+    }
+    const assignedCentreId = requireString(centreId, "centreId");
+    const task = await getTask(taskId);
+    if (!task || task.centreId !== assignedCentreId) throw new NotFoundError("Pickup task not found");
+    if (task.taskType !== "DONATION_PICKUP") {
+      throw new ValidationError("Receipt confirmation only supports donation pickup tasks");
+    }
+    if (task.status !== "AWAITING_CENTRE_CONFIRMATION") {
+      throw new ConflictError("Only delivered donations can be confirmed as received");
+    }
+
+    const donation = await getByKey(client, tables.donations, { donationId: task.relatedRecordId });
+    if (!donation) throw new NotFoundError("Related donation not found");
+    if (donation.status !== "PICKED_UP" || donation.preferredCentreId !== assignedCentreId) {
+      throw new ConflictError("Donation is not awaiting receipt at this centre");
+    }
+    const receivedQty = actualReceivedQty === undefined
+      ? donation.quantity
+      : requireNonNegativeInteger(actualReceivedQty, "actualReceivedQty");
+    if (receivedQty !== donation.quantity) {
+      throw new ValidationError("Report a discrepancy when the received quantity differs from the donation quantity");
+    }
+
+    const updatedAt = isoTimestamp(now);
+    const taskActivity = makeActivityLog({
+      ...actor,
+      eventType: "CENTRE_RECEIPT_CONFIRMED",
+      targetType: "TASK",
+      targetId: task.taskId,
+      summary: "Centre confirmed receipt of the donation",
+      details: { donationId: donation.donationId, centreId: assignedCentreId },
+    }, dependencies);
+    const donationActivity = makeActivityLog({
+      ...actor,
+      eventType: "DONATION_RECEIVED",
+      targetType: "DONATION",
+      targetId: donation.donationId,
+      summary: "Centre confirmed donation receipt",
+      details: { actualReceivedQty: receivedQty, centreId: assignedCentreId, taskId: task.taskId },
+    }, dependencies);
+    const transaction = [
+      {
+        Update: {
+          TableName: tableName,
+          Key: { taskId: task.taskId },
+          UpdateExpression: "SET #status = :completed, #statusCreatedAt = :nextTaskKey, #completedAt = :updatedAt, #receivedAt = :updatedAt, #receivedByUserId = :centreUserId, #updatedAt = :updatedAt",
+          ConditionExpression: "#status = :awaiting AND #taskType = :donationPickup AND #centreId = :centreId AND #statusCreatedAt = :expectedTaskKey",
+          ExpressionAttributeNames: {
+            "#status": "status",
+            "#taskType": "taskType",
+            "#centreId": "centreId",
+            "#statusCreatedAt": "statusCreatedAt",
+            "#completedAt": "completedAt",
+            "#receivedAt": "receivedAt",
+            "#receivedByUserId": "receivedByUserId",
+            "#updatedAt": "updatedAt",
+          },
+          ExpressionAttributeValues: {
+            ":completed": "COMPLETED",
+            ":awaiting": "AWAITING_CENTRE_CONFIRMATION",
+            ":donationPickup": "DONATION_PICKUP",
+            ":centreId": assignedCentreId,
+            ":nextTaskKey": compositeStatusKey("COMPLETED", task.createdAt, task.taskId),
+            ":expectedTaskKey": task.statusCreatedAt,
+            ":centreUserId": actor.actorUserId,
+            ":updatedAt": updatedAt,
+          },
+        },
+      },
+      {
+        Update: {
+          TableName: tables.donations,
+          Key: { donationId: donation.donationId },
+          UpdateExpression: "SET #status = :received, #statusCreatedAt = :nextDonationKey, #actualReceivedQty = :actualReceivedQty, #updatedAt = :updatedAt",
+          ConditionExpression: "#status = :pickedUp AND #statusCreatedAt = :expectedDonationKey",
+          ExpressionAttributeNames: {
+            "#status": "status",
+            "#statusCreatedAt": "statusCreatedAt",
+            "#actualReceivedQty": "actualReceivedQty",
+            "#updatedAt": "updatedAt",
+          },
+          ExpressionAttributeValues: {
+            ":received": "RECEIVED",
+            ":pickedUp": "PICKED_UP",
+            ":nextDonationKey": compositeStatusKey("RECEIVED", donation.createdAt, donation.donationId),
+            ":expectedDonationKey": donation.statusCreatedAt,
+            ":actualReceivedQty": receivedQty,
+            ":updatedAt": updatedAt,
+          },
+        },
+      },
+      {
+        ConditionCheck: {
+          TableName: tables.centres,
+          Key: { centreId: assignedCentreId },
+          ConditionExpression: "#status = :active",
+          ExpressionAttributeNames: { "#status": "status" },
+          ExpressionAttributeValues: { ":active": "ACTIVE" },
+        },
+      },
+    ];
+    if (receivedQty > 0) {
+      transaction.push({
+        Update: {
+          TableName: tables.inventory,
+          Key: { centreId: assignedCentreId, itemCategory: donation.itemCategory },
+          UpdateExpression: "SET #availableQty = #availableQty + :quantity, #freeQty = #freeQty + :quantity, #updatedAt = :updatedAt",
+          ConditionExpression: "attribute_exists(#centreId) AND attribute_exists(#freeQty)",
+          ExpressionAttributeNames: {
+            "#centreId": "centreId",
+            "#availableQty": "availableQty",
+            "#freeQty": "freeQty",
+            "#updatedAt": "updatedAt",
+          },
+          ExpressionAttributeValues: { ":quantity": receivedQty, ":updatedAt": updatedAt },
+        },
+      });
+    }
+    transaction.push(
+      activityPut(tables.activityLogs, taskActivity),
+      activityPut(tables.activityLogs, donationActivity),
+    );
+
+    await sendTransactionOrConflict(
+      client,
+      transaction,
+      "Pickup task, donation, centre, or inventory changed before receipt confirmation"
+    );
+    return {
+      task: await getTask(task.taskId),
+      donation: await getByKey(client, tables.donations, { donationId: donation.donationId }),
+    };
+  }
+
+  async function reportDonationDiscrepancy({
+    taskId,
+    centreId,
+    actualReceivedQty,
+    description,
+    actor,
+  }) {
+    if (!actor || actor.actorRole !== "CENTRE") {
+      throw new ValidationError("Only a centre manager can report a donation discrepancy");
+    }
+    const assignedCentreId = requireString(centreId, "centreId");
+    const reason = requireString(description, "description", { maxLength: 1000 });
+    const actualQty = requireNonNegativeInteger(actualReceivedQty, "actualReceivedQty");
+    const task = await getTask(taskId);
+    if (!task || task.centreId !== assignedCentreId) throw new NotFoundError("Pickup task not found");
+    if (task.taskType !== "DONATION_PICKUP") {
+      throw new ValidationError("Discrepancies are only supported for donation pickup tasks");
+    }
+    if (task.status !== "AWAITING_CENTRE_CONFIRMATION") {
+      throw new ConflictError("Only delivered donations can have a receipt discrepancy reported");
+    }
+    const donation = await getByKey(client, tables.donations, { donationId: task.relatedRecordId });
+    if (!donation || donation.status !== "PICKED_UP" || donation.preferredCentreId !== assignedCentreId) {
+      throw new ConflictError("Donation is not awaiting receipt at this centre");
+    }
+
+    const updatedAt = isoTimestamp(now);
+    const discrepancy = {
+      description: reason,
+      expectedQty: donation.quantity,
+      actualReceivedQty: actualQty,
+      reportedAt: updatedAt,
+      reportedByUserId: actor.actorUserId,
+      status: "OPEN",
+    };
+    const activity = makeActivityLog({
+      ...actor,
+      eventType: "DONATION_RECEIPT_DISCREPANCY_REPORTED",
+      targetType: "TASK",
+      targetId: task.taskId,
+      summary: "Centre reported a donation receipt discrepancy for admin review",
+      details: {
+        donationId: donation.donationId,
+        centreId: assignedCentreId,
+        expectedQty: donation.quantity,
+        actualReceivedQty: actualQty,
+        description: reason,
+      },
+    }, dependencies);
+
+    await sendTransactionOrConflict(client, [
+      {
+        Update: {
+          TableName: tableName,
+          Key: { taskId: task.taskId },
+          UpdateExpression: "SET #discrepancy = :discrepancy, #updatedAt = :updatedAt",
+          ConditionExpression: "#status = :awaiting AND #taskType = :donationPickup AND #centreId = :centreId AND #statusCreatedAt = :expectedTaskKey AND attribute_not_exists(#discrepancy)",
+          ExpressionAttributeNames: {
+            "#status": "status",
+            "#taskType": "taskType",
+            "#centreId": "centreId",
+            "#statusCreatedAt": "statusCreatedAt",
+            "#discrepancy": "discrepancy",
+            "#updatedAt": "updatedAt",
+          },
+          ExpressionAttributeValues: {
+            ":awaiting": "AWAITING_CENTRE_CONFIRMATION",
+            ":donationPickup": "DONATION_PICKUP",
+            ":centreId": assignedCentreId,
+            ":expectedTaskKey": task.statusCreatedAt,
+            ":discrepancy": discrepancy,
+            ":updatedAt": updatedAt,
+          },
+        },
+      },
+      {
+        ConditionCheck: {
+          TableName: tables.centres,
+          Key: { centreId: assignedCentreId },
+          ConditionExpression: "#status = :active",
+          ExpressionAttributeNames: { "#status": "status" },
+          ExpressionAttributeValues: { ":active": "ACTIVE" },
+        },
+      },
+      activityPut(tables.activityLogs, activity),
+    ], "Pickup task changed or a discrepancy was already reported");
+
+    return getTask(task.taskId);
+  }
+
+  async function listDiscrepancies({ limit, nextKey }) {
+    const statuses = ["AWAITING_CENTRE_CONFIRMATION", "COMPLETED"];
+    const pageSize = limit || 50;
+    const cursor = nextKey || {};
+    const items = [];
+    const nextKeys = {};
+    for (const status of statuses) {
+      let statusNextKey = cursor[status];
+      while (items.length < pageSize) {
+        const page = await listDetailedByStatus({
+          status,
+          limit: Math.max(1, pageSize - items.length),
+          nextKey: statusNextKey,
+          taskType: "DONATION_PICKUP",
+        });
+        items.push(...page.items.filter((task) => task.discrepancy?.status === "OPEN"));
+        statusNextKey = page.nextKey;
+        if (!statusNextKey) break;
+      }
+      if (statusNextKey) nextKeys[status] = statusNextKey;
+    }
+    items.sort((left, right) => (
+      String(right.discrepancy.reportedAt).localeCompare(String(left.discrepancy.reportedAt))
+    ));
+    return { items, nextKey: Object.keys(nextKeys).length ? nextKeys : undefined };
   }
 
   async function cancelDonationPickup({ taskId, actor }) {
@@ -357,12 +763,20 @@ function createTasksRepository(dependencies) {
     if (!TASK_TRANSITIONS[expectedStatus].includes(status)) {
       throw new ValidationError(`Unsupported task status transition: ${expectedStatus} -> ${status}`);
     }
-    if (status === "COMPLETED" || status === "CANCELLED") {
-      throw new ValidationError("Task completion or cancellation requires a coordinated domain transaction");
+    if ([
+      "PICKED_UP",
+      "AWAITING_CENTRE_CONFIRMATION",
+      "COMPLETED",
+      "CANCELLED",
+    ].includes(status)) {
+      throw new ValidationError("This task transition requires a coordinated domain transaction");
     }
     const current = await getTask(taskId);
     if (!current) throw new NotFoundError("Task not found");
     if (current.status !== expectedStatus) throw new ConflictError("Task status changed; reload before updating");
+    if (current.taskType === "DONATION_PICKUP" && status === "IN_PROGRESS") {
+      throw new ValidationError("Donation pickup tasks require explicit pickup confirmation");
+    }
 
     const updatedAt = isoTimestamp(now);
     const names = {
@@ -379,11 +793,6 @@ function createTasksRepository(dependencies) {
       ":expectedStatusCreatedAt": current.statusCreatedAt,
     };
     let updateExpression = "SET #status = :status, #statusCreatedAt = :statusCreatedAt, #updatedAt = :updatedAt";
-    if (status === "COMPLETED") {
-      names["#completedAt"] = "completedAt";
-      values[":completedAt"] = updatedAt;
-      updateExpression += ", #completedAt = :completedAt";
-    }
     const activity = makeActivityLog({
       ...actor,
       eventType: `TASK_${status}`,
@@ -411,12 +820,18 @@ function createTasksRepository(dependencies) {
   return {
     claimTask,
     cancelDonationPickup,
-    completeDonationPickup,
+    confirmDonationPickup,
+    confirmDonationReceipt,
     createTask,
+    findDonationPickupTask,
     getTask,
+    listDetailedByStatus,
+    listDiscrepancies,
     listByCentreStatus,
     listByStatus,
     listByVolunteer,
+    markDonationDelivered,
+    reportDonationDiscrepancy,
     updateStatus,
   };
 }
