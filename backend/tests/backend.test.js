@@ -3,7 +3,11 @@
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const test = require("node:test");
-const { SignUpCommand, ConfirmSignUpCommand } = require("@aws-sdk/client-cognito-identity-provider");
+const {
+  AdminDeleteUserCommand,
+  SignUpCommand,
+  ConfirmSignUpCommand,
+} = require("@aws-sdk/client-cognito-identity-provider");
 const { PutObjectCommand } = require("@aws-sdk/client-s3");
 const {
   actorFrom,
@@ -14,9 +18,16 @@ const { clearJwksCache, verifyCognitoJwt } = require("../src/auth/jwt");
 const { createHandler } = require("../src/handlers/api");
 const { createCognitoService } = require("../src/services/cognito");
 const { createUploadService } = require("../src/services/s3Uploads");
+const { sessionCookies } = require("../src/auth/session");
 const { ForbiddenError, HttpError, ServiceUnavailableError } = require("../src/utils/errors");
 const { decodeCursor, encodeCursor, parseBody, readPage } = require("../src/utils/http");
-const { errorResponse, successResponse } = require("../src/utils/response");
+const {
+  errorResponse,
+  isAllowedOrigin,
+  successResponse,
+} = require("../src/utils/response");
+
+const PRODUCTION_FRONTEND_ORIGIN = "https://blanket-run-imwgqe.amplify.app";
 
 function makeJwt(privateKey, header, claims) {
   const encodedHeader = Buffer.from(JSON.stringify(header)).toString("base64url");
@@ -115,6 +126,17 @@ test("success and error responses use a consistent envelope without exposing sta
   assert.equal(success.headers["access-control-allow-credentials"], "true");
   assert.equal(success.headers["access-control-allow-origin"], "https://app.example.org");
 
+  const wildcardOverride = successResponse({}, "Loaded", {
+    event: { headers: { origin: PRODUCTION_FRONTEND_ORIGIN } },
+    headers: { "access-control-allow-origin": "*" },
+  });
+  assert.equal(wildcardOverride.headers["access-control-allow-origin"], PRODUCTION_FRONTEND_ORIGIN);
+  const wildcardConfigured = successResponse({}, "Loaded", {
+    event: { headers: { origin: "*" } },
+    environment: { CORS_ALLOWED_ORIGINS: "*" },
+  });
+  assert.equal(wildcardConfigured.headers["access-control-allow-origin"], undefined);
+
   const internal = new Error("database endpoint password=secret");
   internal.stack = "private stack trace";
   const failure = errorResponse(internal);
@@ -131,6 +153,89 @@ test("success and error responses use a consistent envelope without exposing sta
   ));
   assert.equal(unavailable.statusCode, 503);
   assert.equal(JSON.parse(unavailable.body).message, "Authentication verification is temporarily unavailable");
+});
+
+test("production Amplify origin receives credentialed CORS on preflight, success, and error responses", async () => {
+  const environment = { CORS_ALLOWED_ORIGINS: "http://localhost:5173" };
+  assert.equal(isAllowedOrigin(PRODUCTION_FRONTEND_ORIGIN, environment), true);
+  assert.equal(isAllowedOrigin("https://unapproved.example.org", environment), false);
+  assert.equal(isAllowedOrigin("*", environment), false);
+  assert.equal(isAllowedOrigin("*", { CORS_ALLOWED_ORIGINS: "*" }), false);
+
+  const handler = createHandler({
+    aws: {},
+    database: {
+      users: { async getUser() { return null; } },
+      centres: {
+        async listCentres(query) {
+          assert.equal(query.status, "ACTIVE");
+          return { items: [], nextKey: undefined };
+        },
+      },
+    },
+    cognito: {},
+    uploads: {},
+    environment,
+    logger: { error() {} },
+  });
+  const corsHeaders = {
+    origin: PRODUCTION_FRONTEND_ORIGIN,
+    "access-control-request-method": "POST",
+    "access-control-request-headers": "content-type",
+  };
+
+  const preflight = await handler({
+    version: "2.0",
+    rawPath: "/auth/login",
+    headers: corsHeaders,
+    requestContext: { http: { method: "OPTIONS" } },
+  });
+  assert.equal(preflight.statusCode, 204);
+  assert.equal(preflight.headers["access-control-allow-origin"], PRODUCTION_FRONTEND_ORIGIN);
+  assert.equal(preflight.headers["access-control-allow-credentials"], "true");
+  assert.equal(preflight.headers["access-control-allow-methods"], "GET, POST, PATCH, PUT, DELETE, OPTIONS");
+  assert.equal(preflight.headers["access-control-allow-headers"], "Authorization, Content-Type");
+
+  const getPreflight = await handler({
+    version: "2.0",
+    rawPath: "/auth/me",
+    headers: {
+      ...corsHeaders,
+      "access-control-request-method": "GET",
+    },
+    requestContext: { http: { method: "OPTIONS" } },
+  });
+  assert.equal(getPreflight.statusCode, 204);
+  assert.equal(getPreflight.headers["access-control-allow-origin"], PRODUCTION_FRONTEND_ORIGIN);
+
+  const rejectedOrigin = await handler({
+    version: "2.0",
+    rawPath: "/centres",
+    headers: { origin: "https://unapproved.example.org" },
+    requestContext: { http: { method: "GET" } },
+  });
+  assert.equal(rejectedOrigin.statusCode, 403);
+  assert.equal(rejectedOrigin.headers["access-control-allow-origin"], undefined);
+
+  const success = await handler({
+    version: "2.0",
+    rawPath: "/centres",
+    headers: { origin: PRODUCTION_FRONTEND_ORIGIN },
+    requestContext: { http: { method: "GET" } },
+  });
+  assert.equal(success.statusCode, 200);
+  assert.equal(success.headers["access-control-allow-origin"], PRODUCTION_FRONTEND_ORIGIN);
+  assert.equal(success.headers["access-control-allow-credentials"], "true");
+
+  const failure = await handler({
+    version: "2.0",
+    rawPath: "/auth/me",
+    headers: { origin: PRODUCTION_FRONTEND_ORIGIN },
+    requestContext: { http: { method: "GET" } },
+  });
+  assert.equal(failure.statusCode, 401);
+  assert.equal(failure.headers["access-control-allow-origin"], PRODUCTION_FRONTEND_ORIGIN);
+  assert.equal(failure.headers["access-control-allow-credentials"], "true");
 });
 
 test("HTTP request helpers validate JSON, pagination cursors, and page limits", () => {
@@ -515,6 +620,408 @@ test("registration creates a pending user only after successful OTP verification
   );
 });
 
+test("confirmed registration succeeds when temporary recovery cleanup fails", async () => {
+  const email = "centre-owner@example.org";
+  const code = "654321";
+  const recovery = {
+    email,
+    cognitoUserId: "cognito-centre-1",
+    fullName: "Centre Owner",
+    phone: "+14155550123",
+    address: "San Francisco",
+    requestedRole: "CENTRE",
+    organisationName: "Winter Centre",
+    passwordSetupRequired: false,
+  };
+  const cleanupError = new Error(`Recovery cleanup failed for ${email}, code=${code}`);
+  cleanupError.name = "ProvisionedThroughputExceededException";
+  cleanupError.$metadata = { requestId: "ddb-cleanup-request" };
+  const logEntries = [];
+  let pendingUserCreated = false;
+  const handler = createHandler({
+    aws: {},
+    database: {
+      users: {
+        async getRegistrationRecovery() {
+          return recovery;
+        },
+        async createPendingUser(input) {
+          pendingUserCreated = true;
+          return {
+            userId: input.userId,
+            fullName: input.fullName,
+            email: input.email,
+            requestedRole: input.requestedRole,
+            accountStatus: "PENDING",
+            organisationName: input.organisationName,
+          };
+        },
+        async deleteRegistrationRecovery() {
+          throw cleanupError;
+        },
+      },
+    },
+    cognitoClient: {
+      async send(command) {
+        if (command instanceof ConfirmSignUpCommand) return {};
+        throw new Error(`Unexpected command ${command.constructor.name}`);
+      },
+    },
+    uploads: {},
+    environment: { COGNITO_CLIENT_ID: "client-id" },
+    logger: {
+      error(message) {
+        logEntries.push(message);
+      },
+    },
+  });
+
+  const response = await handler({
+    version: "2.0",
+    rawPath: "/auth/confirm-registration",
+    requestContext: {
+      requestId: "api-confirm-request",
+      routeKey: "POST /auth/confirm-registration",
+      http: { method: "POST", path: "/auth/confirm-registration" },
+    },
+    body: JSON.stringify({ email, code }),
+  });
+
+  assert.equal(response.statusCode, 200);
+  assert.equal(pendingUserCreated, true);
+  assert.equal(JSON.parse(response.body).data.user.status, "PENDING");
+  assert.equal(response.body.includes("Recovery cleanup failed"), false);
+  assert.equal(response.body.includes(code), false);
+  assert.equal(logEntries.length, 1);
+  const log = JSON.parse(logEntries[0]);
+  assert.equal(log.event, "registration_recovery_cleanup_failed");
+  assert.equal(log.errorName, "ProvisionedThroughputExceededException");
+  assert.equal(log.awsService, "DynamoDB");
+  assert.equal(log.awsRequestId, "ddb-cleanup-request");
+  assert.equal(log.requestContext.requestId, "api-confirm-request");
+  assert.equal(logEntries[0].includes(email), false);
+  assert.equal(logEntries[0].includes(code), false);
+});
+
+test("admin can approve a centre registration without assigning a physical centre", async () => {
+  const admin = {
+    userId: "admin-1",
+    email: "admin@example.org",
+    approvedRole: "ADMIN",
+    accountStatus: "ACTIVE",
+  };
+  const applicant = {
+    userId: "centre-owner-1",
+    email: "centre-owner@example.org",
+    fullName: "Centre Owner",
+    requestedRole: "CENTRE",
+    accountStatus: "PENDING",
+    organisationName: "Winter Centre",
+  };
+  let approval;
+  const handler = createHandler({
+    aws: {},
+    database: {
+      users: {
+        async getUser(userId) {
+          return userId === admin.userId ? admin : applicant;
+        },
+        async updateAccountStatus(input) {
+          approval = input;
+          return {
+            ...applicant,
+            accountStatus: input.status,
+            approvedRole: input.approvedRole,
+          };
+        },
+      },
+      centres: {},
+    },
+    cognito: {},
+    uploads: {},
+    environment: {},
+    verifyToken: async () => cognitoClaims({
+      sub: admin.userId,
+      email: admin.email,
+    }),
+    logger: { error() {} },
+  });
+
+  const response = await handler({
+    version: "2.0",
+    rawPath: "/admin/users/centre-owner-1/approve",
+    headers: {
+      authorization: "Bearer admin-token",
+      origin: PRODUCTION_FRONTEND_ORIGIN,
+    },
+    requestContext: { http: { method: "PATCH" } },
+    body: JSON.stringify({ approvedRole: "CENTRE" }),
+  });
+
+  assert.equal(response.statusCode, 200);
+  assert.equal(JSON.parse(response.body).data.accountStatus, "ACTIVE");
+  assert.equal(JSON.parse(response.body).data.approvedRole, "CENTRE");
+  assert.equal(approval.centreId, undefined);
+  assert.equal(approval.reviewedBy, admin.userId);
+});
+
+test("centre profile API is Centre-only and creates profiles through the owner association", async () => {
+  const centreOwner = {
+    userId: "centre-owner-1",
+    email: "centre-owner@example.org",
+    fullName: "Centre Owner",
+    approvedRole: "CENTRE",
+    accountStatus: "ACTIVE",
+  };
+  const admin = {
+    userId: "admin-1",
+    email: "admin@example.org",
+    approvedRole: "ADMIN",
+    accountStatus: "ACTIVE",
+  };
+  let profileInput;
+  const handler = createHandler({
+    aws: {},
+    database: {
+      users: {
+        async getUser(userId) {
+          return userId === admin.userId ? admin : centreOwner;
+        },
+      },
+      centres: {
+        async getCentreProfile(input) {
+          assert.equal(input.managerUserId, centreOwner.userId);
+          return null;
+        },
+        async createCentreProfile(input, ownerUserId, actor) {
+          profileInput = { input, ownerUserId, actor };
+          return {
+            centreId: "centre-location-1",
+            ...input,
+            managerUserId: ownerUserId,
+            status: "INACTIVE",
+            createdAt: "2026-12-19T00:00:00.000Z",
+            updatedAt: "2026-12-19T00:00:00.000Z",
+          };
+        },
+      },
+    },
+    cognito: {},
+    uploads: {},
+    environment: {},
+    verifyToken: async (token) => token === "admin-token"
+      ? cognitoClaims({ sub: admin.userId, email: admin.email })
+      : cognitoClaims({ sub: centreOwner.userId, email: centreOwner.email }),
+    logger: { error() {} },
+  });
+  const ownerHeaders = {
+    authorization: "Bearer centre-token",
+    origin: PRODUCTION_FRONTEND_ORIGIN,
+  };
+  const profile = await handler({
+    version: "2.0",
+    rawPath: "/centre/profile",
+    headers: ownerHeaders,
+    requestContext: { http: { method: "GET" } },
+  });
+  assert.equal(profile.statusCode, 200);
+  assert.equal(JSON.parse(profile.body).data, null);
+
+  const request = {
+    name: "Winter Distribution Centre",
+    address: {
+      line1: "12 Example Road",
+      city: "Bengaluru",
+      region: "Karnataka",
+      postalCode: "560001",
+      country: "IN",
+    },
+    contact: {
+      name: "Centre Owner",
+      phone: "+14155550123",
+      email: centreOwner.email,
+    },
+  };
+  const created = await handler({
+    version: "2.0",
+    rawPath: "/centre/profile",
+    headers: ownerHeaders,
+    requestContext: { http: { method: "POST" } },
+    body: JSON.stringify(request),
+  });
+  assert.equal(created.statusCode, 201);
+  assert.equal(JSON.parse(created.body).data.status, "INACTIVE");
+  assert.equal(profileInput.ownerUserId, centreOwner.userId);
+  assert.equal(profileInput.actor.actorRole, "CENTRE");
+
+  const denied = await handler({
+    version: "2.0",
+    rawPath: "/centre/profile",
+    headers: {
+      authorization: "Bearer admin-token",
+      origin: PRODUCTION_FRONTEND_ORIGIN,
+    },
+    requestContext: { http: { method: "POST" } },
+    body: JSON.stringify(request),
+  });
+  assert.equal(denied.statusCode, 403);
+});
+
+test("admin can activate an owner-submitted centre using the existing management endpoint", async () => {
+  const admin = {
+    userId: "admin-1",
+    email: "admin@example.org",
+    approvedRole: "ADMIN",
+    accountStatus: "ACTIVE",
+  };
+  const centre = {
+    centreId: "centre-location-1",
+    managerUserId: "centre-owner-1",
+    name: "Winter Centre",
+    status: "INACTIVE",
+  };
+  let update;
+  const handler = createHandler({
+    aws: {},
+    database: {
+      users: {
+        async getUser() {
+          return admin;
+        },
+      },
+      centres: {
+        async updateCentre(input) {
+          update = input;
+          return { ...centre, ...input.updates };
+        },
+      },
+    },
+    cognito: {},
+    uploads: {},
+    environment: {},
+    verifyToken: async () => cognitoClaims({
+      sub: admin.userId,
+      email: admin.email,
+    }),
+    logger: { error() {} },
+  });
+
+  const response = await handler({
+    version: "2.0",
+    rawPath: "/admin/centres/centre-location-1",
+    headers: {
+      authorization: "Bearer admin-token",
+      origin: PRODUCTION_FRONTEND_ORIGIN,
+    },
+    requestContext: { http: { method: "PATCH" } },
+    body: JSON.stringify({ status: "ACTIVE" }),
+  });
+
+  assert.equal(response.statusCode, 200);
+  assert.equal(JSON.parse(response.body).data.status, "ACTIVE");
+  assert.equal(update.centreId, centre.centreId);
+  assert.deepEqual(update.updates, { status: "ACTIVE" });
+});
+
+test("registration staging logs a redacted original database error and returns a generic response", async () => {
+  const registration = {
+    email: "private@example.org",
+    password: "PasswordNeverLog!",
+    fullName: "Private Person",
+    phone: "+61400000000",
+    address: {
+      line1: "12 Example Road",
+      city: "Sydney",
+      region: "NSW",
+      postalCode: "2000",
+      country: "AU",
+    },
+    requestedRole: "DONOR",
+  };
+  const databaseError = new Error(
+    `Write failed for ${registration.email}, ${registration.fullName}, ${registration.phone}, ${registration.address.line1}, and password=${registration.password}`,
+  );
+  databaseError.name = "ConditionalCheckFailedException";
+  databaseError.$metadata = { requestId: "ddb-request-123" };
+  const logEntries = [];
+  let cognitoCleanupCalled = false;
+  const handler = createHandler({
+    aws: {},
+    database: {
+      users: {
+        async getRegistrationRecovery() {
+          return null;
+        },
+        async saveRegistrationRecovery() {
+          throw databaseError;
+        },
+      },
+    },
+    cognitoClient: {
+      async send(command) {
+        if (command instanceof SignUpCommand) return { UserSub: "cognito-user-id" };
+        if (command instanceof AdminDeleteUserCommand) {
+          cognitoCleanupCalled = true;
+          return {};
+        }
+        throw new Error(`Unexpected command ${command.constructor.name}`);
+      },
+    },
+    uploads: {},
+    environment: {
+      COGNITO_CLIENT_ID: "client-id",
+      COGNITO_USER_POOL_ID: "pool-id",
+      CORS_ALLOWED_ORIGINS: "http://localhost:5173",
+    },
+    logger: {
+      error(message) {
+        logEntries.push(message);
+      },
+    },
+  });
+
+  const response = await handler({
+    version: "2.0",
+    rawPath: "/auth/register",
+    headers: { origin: PRODUCTION_FRONTEND_ORIGIN },
+    requestContext: {
+      requestId: "api-request-123",
+      routeKey: "POST /auth/register",
+      http: { method: "POST", path: "/auth/register" },
+    },
+    body: JSON.stringify(registration),
+  });
+
+  assert.equal(response.statusCode, 503);
+  assert.deepEqual(JSON.parse(response.body), {
+    success: false,
+    message: "Registration could not be saved. Please try again.",
+  });
+  assert.equal(cognitoCleanupCalled, true);
+  assert.equal(logEntries.length, 1);
+  const log = JSON.parse(logEntries[0]);
+  assert.equal(log.event, "registration_recovery_save_failed");
+  assert.equal(log.errorName, "ConditionalCheckFailedException");
+  assert.match(log.errorMessage, /Write failed/);
+  assert.equal(log.awsService, "DynamoDB");
+  assert.equal(log.awsRequestId, "ddb-request-123");
+  assert.deepEqual(log.requestContext, {
+    requestId: "api-request-123",
+    routeKey: "POST /auth/register",
+    method: "POST",
+  });
+  for (const sensitiveValue of [
+    registration.email,
+    registration.password,
+    registration.fullName,
+    registration.phone,
+    registration.address.line1,
+  ]) {
+    assert.equal(logEntries[0].includes(sensitiveValue), false);
+    assert.equal(response.body.includes(sensitiveValue), false);
+  }
+});
+
 test("S3 upload URLs are scoped, short-lived, and bound to declared image size and type", async () => {
   let signedCommand;
   let signedOptions;
@@ -573,7 +1080,9 @@ test("HTTP API login returns a compatible user profile and keeps Cognito tokens 
       COGNITO_USER_POOL_ID: "ap-south-1_testpool",
       COGNITO_CLIENT_ID: "client-id",
       CORS_ALLOWED_ORIGINS: "http://localhost:5173",
-      SESSION_COOKIE_SECURE: "true",
+      AWS_LAMBDA_FUNCTION_NAME: "blanket-run-api",
+      SESSION_COOKIE_SAME_SITE: "Lax",
+      SESSION_COOKIE_SECURE: "false",
     },
     verifyToken: async () => cognitoClaims(),
     logger: { error() {} },
@@ -581,7 +1090,7 @@ test("HTTP API login returns a compatible user profile and keeps Cognito tokens 
   const response = await handler({
     version: "2.0",
     rawPath: "/auth/login",
-    headers: { origin: "http://localhost:5173" },
+    headers: { origin: PRODUCTION_FRONTEND_ORIGIN },
     requestContext: { http: { method: "POST" } },
     body: JSON.stringify({ email: "user@example.org", password: "example-password" }),
   });
@@ -591,11 +1100,42 @@ test("HTTP API login returns a compatible user profile and keeps Cognito tokens 
   assert.equal(payload.user.role, "DONOR");
   assert.equal(payload.user.status, "ACTIVE");
   assert.equal(payload.data.user.userId, "cognito-user-1");
+  assert.equal(response.headers["access-control-allow-origin"], PRODUCTION_FRONTEND_ORIGIN);
+  assert.equal(response.headers["access-control-allow-credentials"], "true");
   assert.equal(response.cookies.length, 2);
-  assert.match(response.cookies[0], /HttpOnly/);
-  assert.match(response.cookies[0], /Secure/);
+  assert.match(response.cookies[0], /^blanket_run_access=/);
+  assert.match(response.cookies[1], /^blanket_run_refresh=/);
+  for (const cookie of response.cookies) {
+    assert.match(cookie, /Path=\//);
+    assert.match(cookie, /HttpOnly/);
+    assert.match(cookie, /Secure/);
+    assert.match(cookie, /SameSite=None/);
+  }
+  assert.match(response.cookies[0], /Max-Age=3600/);
+  assert.doesNotMatch(response.cookies[1], /Max-Age=/);
   assert.equal(response.body.includes("access.jwt.token"), false);
   assert.equal(response.body.includes("refresh-token"), false);
+});
+
+test("local session cookie settings retain the existing Lax and Secure overrides", () => {
+  const cookies = sessionCookies({}, {
+    AccessToken: "access-token",
+    RefreshToken: "refresh-token",
+    ExpiresIn: 120,
+  }, {
+    SESSION_COOKIE_NAME: "local_access",
+    SESSION_REFRESH_COOKIE_NAME: "local_refresh",
+    SESSION_COOKIE_SAME_SITE: "Lax",
+    SESSION_COOKIE_SECURE: "false",
+  });
+
+  assert.match(cookies[0], /^local_access=/);
+  assert.match(cookies[1], /^local_refresh=/);
+  assert.match(cookies[0], /Path=\//);
+  assert.match(cookies[0], /HttpOnly/);
+  assert.match(cookies[0], /SameSite=Lax/);
+  assert.doesNotMatch(cookies[0], /Secure/);
+  assert.match(cookies[0], /Max-Age=120/);
 });
 
 test("cookie-authenticated writes require an allowed Origin", async () => {

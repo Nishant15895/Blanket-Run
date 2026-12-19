@@ -15,6 +15,20 @@ const {
 } = require("../../utils/errors");
 const { normalizeEmail } = require("../../database/shared");
 
+function registrationLogContext(event) {
+  const context = event && event.requestContext;
+  const http = context && context.http;
+  const result = {};
+  if (context && typeof context.requestId === "string") {
+    result.requestId = context.requestId;
+  }
+  if (context && typeof context.routeKey === "string") {
+    result.routeKey = context.routeKey;
+  }
+  if (http && typeof http.method === "string") result.method = http.method;
+  return Object.keys(result).length ? result : undefined;
+}
+
 function createAuthRoutes(context) {
   const {
     database,
@@ -64,7 +78,7 @@ function createAuthRoutes(context) {
       method: "POST",
       pattern: "/auth/register",
       public: true,
-      run: async ({ body }) => {
+      run: async ({ body, event }) => {
         if (
           body.details !== undefined &&
           String(body.details).trim() !== ""
@@ -84,6 +98,7 @@ function createAuthRoutes(context) {
           requestedRole: body.requestedRole || body.role,
           organisationName:
             body.organisationName || body.organisation,
+          requestContext: registrationLogContext(event),
         });
 
         return {
@@ -103,10 +118,11 @@ function createAuthRoutes(context) {
       method: "POST",
       pattern: "/auth/confirm-registration",
       public: true,
-      run: async ({ body }) => {
+      run: async ({ body, event }) => {
         const result = await cognito.confirmRegistration({
           email: body.email,
           code: body.code,
+          requestContext: registrationLogContext(event),
         });
 
         const user = result.user;

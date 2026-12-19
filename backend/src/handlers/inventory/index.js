@@ -19,6 +19,31 @@ function createInventoryRoutes({ database }) {
   return [
     {
       method: "GET",
+      pattern: "/centre/profile",
+      roles: ["CENTRE"],
+      run: async ({ identity }) => ({
+        data: await database.centres.getCentreProfile({
+          centreId: identity.user.centreId,
+          managerUserId: identity.user.userId,
+        }),
+      }),
+    },
+    {
+      method: "POST",
+      pattern: "/centre/profile",
+      roles: ["CENTRE"],
+      run: async ({ body, identity }) => ({
+        data: await database.centres.createCentreProfile(
+          body,
+          identity.user.userId,
+          actorFrom(identity),
+        ),
+        message: "Centre profile submitted for admin review",
+        statusCode: 201,
+      }),
+    },
+    {
+      method: "GET",
       pattern: "/centre/donations",
       roles: ["CENTRE"],
       run: async ({ event, identity }) => {

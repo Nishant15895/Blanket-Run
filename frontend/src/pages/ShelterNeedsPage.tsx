@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react'
 import { ClipboardList, MapPin } from 'lucide-react'
 import { useUser } from '../context/auth'
+import { navigate } from '../router'
 import {
   createShelterRequest,
+  getCentreProfile,
   listAdminShelterRequests,
   listCentreRequests,
   listMyShelterRequests,
@@ -55,6 +57,7 @@ export default function ShelterNeedsPage() {
   const [submitting, setSubmitting] = useState(false)
   const [busyRequestId, setBusyRequestId] = useState<string | null>(null)
   const [refreshKey, setRefreshKey] = useState(0)
+  const [centreStatus, setCentreStatus] = useState<'ACTIVE' | 'INACTIVE' | null>(null)
   const [itemCategory, setItemCategory] = useState(categories[0].value)
   const [requestedQty, setRequestedQty] = useState('1')
   const [deliveryAddress, setDeliveryAddress] = useState('')
@@ -67,24 +70,40 @@ export default function ShelterNeedsPage() {
 
   useEffect(() => {
     let active = true
-    fetchRequests().then(
-      (result) => {
+    async function load() {
+      try {
+        if (isAssignedCentre) {
+          const profile = await getCentreProfile()
+          if (!active) return
+          setCentreStatus(profile?.status ?? null)
+          if (profile?.status === 'INACTIVE') {
+            setRequests([])
+            setError('')
+            setLoading(false)
+            return
+          }
+        } else {
+          setCentreStatus(null)
+        }
+
+        const result = await fetchRequests()
         if (!active) return
         setRequests(uniqueRequests(result))
         setError('')
         setLoading(false)
-      },
-      (loadError: unknown) => {
+      } catch (loadError) {
         if (!active) return
         setError(friendlyMessage(loadError))
         setLoading(false)
       }
-    )
+    }
+
+    void load()
 
     return () => {
       active = false
     }
-  }, [fetchRequests, refreshKey])
+  }, [fetchRequests, isAssignedCentre, refreshKey])
 
   function refreshRequests() {
     setLoading(true)
@@ -150,6 +169,7 @@ export default function ShelterNeedsPage() {
     : isAssignedCentre
       ? 'Centre intake requests'
       : 'Your shelter requests'
+  const awaitingCentreActivation = isAssignedCentre && centreStatus === 'INACTIVE'
 
   return (
     <>
@@ -173,7 +193,33 @@ export default function ShelterNeedsPage() {
       {error && <div className="banner banner-warning" role="alert">{error}</div>}
       {message && <div className="banner" role="status">{message}</div>}
 
-      {canSubmitRequest && (
+      {user.role === 'CENTRE' && (
+        <section className="card">
+          <h2>Physical centre profile</h2>
+          <p className="muted">
+            {awaitingCentreActivation
+              ? 'Your centre location is awaiting administrator activation.'
+              : user.centreId
+                ? 'View the status and details of your assigned centre location.'
+                : 'Approved distribution centre owners can register their physical location here.'}
+          </p>
+          <button
+            className="btn btn-secondary"
+            type="button"
+            onClick={() => navigate('/centre/profile')}
+          >
+            {user.centreId ? 'View centre profile' : 'Create centre profile'}
+          </button>
+        </section>
+      )}
+
+      {awaitingCentreActivation ? (
+        <EmptyState title="Centre activation required" icon={<ClipboardList size={24} />}>
+          Centre requests and operations will be available after an administrator activates your location.
+        </EmptyState>
+      ) : (
+        <>
+          {canSubmitRequest && (
         <section className="card">
           <h2>Submit a shelter request</h2>
           <p className="muted">
@@ -221,7 +267,7 @@ export default function ShelterNeedsPage() {
             </div>
           </form>
         </section>
-      )}
+          )}
 
       {user.role === 'CENTRE' && !user.centreId && !canSubmitRequest && (
         <div className="banner banner-warning" role="status">
@@ -293,6 +339,8 @@ export default function ShelterNeedsPage() {
             </article>
           ))}
         </div>
+        )}
+        </>
       )}
     </>
   )

@@ -167,7 +167,10 @@ export async function confirmSignUp(
   email: string,
   code: string
 ): Promise<void> {
-  const result = await apiRequest<ApiResponse<Record<string, never>>>(
+  const result = await apiRequest<ApiResponse<{
+    user?: ApiUser
+    passwordSetupRequired?: boolean
+  }>>(
     '/auth/confirm-registration',
     {
       method: 'POST',
@@ -178,7 +181,7 @@ export async function confirmSignUp(
     }
   )
 
-  if (!result.data) {
+  if (!result.data?.user) {
     throw new Error(
       result.message || 'Email verification could not be completed.'
     )
@@ -309,17 +312,56 @@ export async function reviewUser(
 export interface AdminCentre {
   id: string
   name: string
-  status?: 'ACTIVE' | 'INACTIVE'
+  status: 'ACTIVE' | 'INACTIVE'
   address?: User['address']
+  managerUserId?: string
+  contact?: string | Record<string, string>
   createdAt?: string
+}
+
+export interface CentreAddress {
+  line1: string
+  city: string
+  region: string
+  postalCode: string
+  country: string
+}
+
+export interface CentreContact {
+  name: string
+  phone: string
+  email: string
+}
+
+export interface CentreProfile {
+  centreId: string
+  name: string
+  status: 'ACTIVE' | 'INACTIVE'
+  managerUserId?: string
+  address: CentreAddress
+  contact: string | CentreContact
+  latitude?: number
+  longitude?: number
+  createdAt: string
+  updatedAt: string
+}
+
+export interface CreateCentreProfileInput {
+  name: string
+  address: CentreAddress
+  contact: CentreContact
+  latitude?: number
+  longitude?: number
 }
 
 export async function listCentres(): Promise<AdminCentre[]> {
   const centres = await listAllPages<{
     centreId: string
     name: string
-    status?: 'ACTIVE' | 'INACTIVE'
+    status: 'ACTIVE' | 'INACTIVE'
     address?: User['address']
+    managerUserId?: string
+    contact?: string | Record<string, string>
     createdAt?: string
   }>('/admin/centres')
 
@@ -328,8 +370,63 @@ export async function listCentres(): Promise<AdminCentre[]> {
     name: centre.name,
     status: centre.status,
     address: centre.address,
+    managerUserId: centre.managerUserId,
+    contact: centre.contact,
     createdAt: centre.createdAt,
   }))
+}
+
+export async function updateCentreStatus(
+  centreId: string,
+  status: AdminCentre['status']
+): Promise<AdminCentre> {
+  const result = await apiRequest<ApiResponse<{
+    centreId: string
+    name: string
+    status: AdminCentre['status']
+    address?: User['address']
+    managerUserId?: string
+    contact?: string | Record<string, string>
+    createdAt?: string
+  }>>(`/admin/centres/${encodeURIComponent(centreId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ status }),
+  })
+
+  if (!result.data) {
+    throw new Error('Centre status was updated, but centre information was not returned.')
+  }
+
+  return {
+    id: result.data.centreId,
+    name: result.data.name,
+    status: result.data.status,
+    address: result.data.address,
+    managerUserId: result.data.managerUserId,
+    contact: result.data.contact,
+    createdAt: result.data.createdAt,
+  }
+}
+
+export async function getCentreProfile(): Promise<CentreProfile | null> {
+  const result = await apiRequest<ApiResponse<CentreProfile | null>>('/centre/profile')
+  if (result.data === undefined) {
+    throw new Error(result.message || 'The centre profile response was invalid.')
+  }
+  return result.data
+}
+
+export async function createCentreProfile(
+  input: CreateCentreProfileInput
+): Promise<CentreProfile> {
+  const result = await apiRequest<ApiResponse<CentreProfile>>('/centre/profile', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  })
+  if (!result.data) {
+    throw new Error(result.message || 'The centre profile was not returned.')
+  }
+  return result.data
 }
 
 export interface AdminDashboardData {

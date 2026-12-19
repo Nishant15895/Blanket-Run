@@ -10,14 +10,22 @@ Errors use `{ "success": false, "message": "..." }`. Login and `/auth/me` additi
 
 Paginated list routes accept `limit` (1-100) and an opaque base64url `cursor`. The response is `data: { "items": [], "nextCursor": "..." }`; send `nextCursor` as the next request's `cursor`. Invalid JSON, unsupported transitions, and invalid quantity/address values are rejected.
 
+## CORS and deployment
+
+The Lambda handler answers `OPTIONS` requests with a 204 preflight response and adds CORS headers to successful and error responses. This applies only when API Gateway forwards the request to Lambda; this repository contains no API Gateway infrastructure configuration, so it cannot establish whether the deployed gateway answers preflight independently.
+
+If API Gateway HTTP API CORS is enabled, configure it separately with allowed origin `https://blanket-run-imwgqe.amplify.app` (exact origin, not `*`), credentials enabled, allowed methods `GET, POST, PATCH, PUT, DELETE, OPTIONS`, and allowed headers `Authorization, Content-Type`. Ensure the gateway-managed preflight and Lambda responses do not conflict.
+
+On AWS Lambda, session cookies are emitted with `SameSite=None; Secure; HttpOnly`. Local development retains the configured cookie behavior; use `SESSION_COOKIE_SAME_SITE=Lax` and `SESSION_COOKIE_SECURE=false` when running over local HTTP.
+
 ## Routes
 
 ### Authentication
 
 | Method and path | Access | Purpose |
 |---|---|---|
-| `POST /auth/register` | Public | Create Cognito account and a PENDING user record. Accepts `fullName` or `name`, `email`, E.164 `phone`, `address`, `requestedRole` or `role` (`DONOR`, `VOLUNTEER`, `CENTRE` only), optional `organisationName`/`organisation`, and optional `password`. When omitted, a random temporary password is sent only to Cognito and discarded; the response says `passwordSetupRequired: true`. |
-| `POST /auth/confirm-registration` | Public | Confirm Cognito email using `{ "email": "...", "code": "..." }`. |
+| `POST /auth/register` | Public | Create the Cognito account and temporary registration recovery data. Accepts `fullName` or `name`, `email`, E.164 `phone`, `address`, `requestedRole` or `role` (`DONOR`, `VOLUNTEER`, `CENTRE` only), optional `organisationName`/`organisation`, and optional `password`. When omitted, a random temporary password is sent only to Cognito and discarded; the response says `passwordSetupRequired: true`. |
+| `POST /auth/confirm-registration` | Public | Confirm Cognito email using `{ "email": "...", "code": "..." }`, then create the PENDING user record. |
 | `POST /auth/login` | Public | Accept `{ "email": "...", "password": "..." }`; verify Cognito token and active DB role/status, then set HttpOnly session cookies. |
 | `POST /auth/refresh` | Refresh cookie | Refresh the Cognito session and re-check the DB account status/role. |
 | `POST /auth/logout` | Session cookie | Revoke the Cognito session and clear cookies. |
@@ -44,7 +52,7 @@ Paginated list routes accept `limit` (1-100) and an opaque base64url `cursor`. T
 | `GET /admin/registrations?status=PENDING&role=VOLUNTEER` | Review registration queue. |
 | `GET /admin/users?status=ACTIVE&role=DONOR` | List accounts; without a status, the handler queries each status partition. |
 | `GET /admin/users/{userId}` | Read the full user record, including fields not projected into the users GSI. |
-| `PATCH /admin/users/{userId}/approve` | Approve a pending user; optional `approvedRole`/`centreId` is trusted only because this route is ADMIN-only. |
+| `PATCH /admin/users/{userId}/approve` | Approve a pending user; optional `approvedRole`/`centreId` is trusted only because this route is ADMIN-only. A CENTRE account may be approved without a physical centre assignment and create its location profile afterward. |
 | `PATCH /admin/users/{userId}/reject` | Reject a pending user; optional `reason`. |
 | `PATCH /admin/users/{userId}/suspend` | Suspend an active account. |
 | `PATCH /admin/users/{userId}/reactivate` | Reactivate a suspended account. |
@@ -54,8 +62,8 @@ Paginated list routes accept `limit` (1-100) and an opaque base64url `cursor`. T
 | `POST /admin/donations/{donationId}/pickup-task` | Assign an approved donation to pickup. Optional `centreId`, `locations`. |
 | `POST /admin/tasks/{taskId}/cancel` | Cancel an unstarted pickup or delivery task with coordinated record updates. |
 | `GET /admin/centres?status=ACTIVE` | List collection centres. |
-| `POST /admin/centres` | Create a centre. |
-| `PATCH /admin/centres/{centreId}` | Update centre fields. |
+| `POST /admin/centres` | Create an administrator-managed centre. |
+| `PATCH /admin/centres/{centreId}` | Update centre fields, including activation status. |
 | `GET /admin/inventory?centreId=...&itemCategory=...` | View inventory through the approved inventory-list GSI. |
 | `GET /admin/requests?status=SUBMITTED` | View shelter requests; omitting status queries all request status partitions. |
 | `PATCH /admin/requests/{requestId}/status` | Apply an allowed non-allocation status transition. Approval/fulfilment must use coordinated inventory/task operations. |
@@ -68,6 +76,8 @@ Collection-centre workflows require an ACTIVE `CENTRE` user with `centreId` assi
 
 | Method and path | Access | Purpose |
 |---|---|---|
+| `GET /centre/profile` | ACTIVE CENTRE user | Return the centre assigned to the caller, or `null` if no profile has been created. |
+| `POST /centre/profile` | ACTIVE CENTRE user without a centre assignment | Submit one physical centre profile using `name`, structured `address`, `contact` string/map, and optional `latitude`/`longitude`. The authenticated user is recorded as `managerUserId` and linked through `Users.centreId`. New profiles have `INACTIVE` status and must be activated by an administrator before centre operations or donor listing. |
 | `GET /centre/donations?status=PICKUP_ASSIGNED` | Assigned centre | List donations for the centre and requested status. |
 | `POST /centre/donations/{donationId}/pickup-task` | Assigned centre | Assign a pickup task for an approved donation. |
 | `POST /centre/donations/{donationId}/receive` | Assigned centre | Confirm receipt with `{ "actualReceivedQty": 3 }`. |

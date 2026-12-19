@@ -12,7 +12,7 @@ const {
   sendTransactionOrConflict,
   validateAddress,
 } = require("./shared");
-const { NotFoundError, ValidationError } = require("./errors");
+const { ConflictError, NotFoundError, ValidationError } = require("./errors");
 
 const CENTRE_STATUSES = Object.freeze(["ACTIVE", "INACTIVE"]);
 const CENTRE_UPDATE_FIELDS = Object.freeze([
@@ -27,6 +27,42 @@ const CENTRE_UPDATE_FIELDS = Object.freeze([
 
 function centreNameKey(name, centreId) {
   return `${name.trim().toLowerCase()}#${centreId}`;
+}
+
+function centreRecord(input, centreId, createdAt, status, managerUserId) {
+  const name = requireString(input.name, "name", { maxLength: 180 });
+  const centre = {
+    centreId,
+    name,
+    entityType: "CENTRE",
+    nameKey: centreNameKey(name, centreId),
+    address: validateAddress(input.address, "address", { allowString: false }),
+    contact: typeof input.contact === "string"
+      ? requireString(input.contact, "contact", { maxLength: 300 })
+      : input.contact,
+    status: requireEnum(status, "status", CENTRE_STATUSES),
+    createdAt,
+    updatedAt: createdAt,
+  };
+  if (typeof centre.contact !== "string" && (!centre.contact || typeof centre.contact !== "object" || Array.isArray(centre.contact))) {
+    throw new ValidationError("contact is required");
+  }
+  if (managerUserId !== undefined) {
+    centre.managerUserId = requireString(managerUserId, "managerUserId");
+  }
+  if (input.latitude !== undefined) {
+    if (typeof input.latitude !== "number" || input.latitude < -90 || input.latitude > 90) {
+      throw new ValidationError("latitude must be between -90 and 90");
+    }
+    centre.latitude = input.latitude;
+  }
+  if (input.longitude !== undefined) {
+    if (typeof input.longitude !== "number" || input.longitude < -180 || input.longitude > 180) {
+      throw new ValidationError("longitude must be between -180 and 180");
+    }
+    centre.longitude = input.longitude;
+  }
+  return centre;
 }
 
 function createCentresRepository(dependencies) {
@@ -54,41 +90,32 @@ function createCentresRepository(dependencies) {
     return queryPage(client, params, { limit, nextKey });
   }
 
+  async function findCentreByManager(managerUserId) {
+    let nextKey;
+    do {
+      const page = await listCentres({ nextKey });
+      const centre = page.items.find((item) => item.managerUserId === managerUserId);
+      if (centre) return centre;
+      nextKey = page.nextKey;
+    } while (nextKey);
+    return null;
+  }
+
+  async function getCentreProfile({ centreId, managerUserId }) {
+    if (centreId) return getCentre(centreId);
+    return findCentreByManager(requireString(managerUserId, "managerUserId"));
+  }
+
   async function createCentre(input, actor) {
     const centreId = requireString(input.centreId, "centreId");
-    const name = requireString(input.name, "name", { maxLength: 180 });
     const createdAt = isoTimestamp(now);
-    const centre = {
+    const centre = centreRecord(
+      input,
       centreId,
-      name,
-      entityType: "CENTRE",
-      nameKey: centreNameKey(name, centreId),
-      address: validateAddress(input.address, "address", { allowString: false }),
-      contact: typeof input.contact === "string"
-        ? requireString(input.contact, "contact", { maxLength: 300 })
-        : input.contact,
-      status: input.status === undefined ? "ACTIVE" : requireEnum(input.status, "status", CENTRE_STATUSES),
       createdAt,
-      updatedAt: createdAt,
-    };
-    if (typeof centre.contact !== "string" && (!centre.contact || typeof centre.contact !== "object" || Array.isArray(centre.contact))) {
-      throw new ValidationError("contact is required");
-    }
-    if (input.managerUserId !== undefined) {
-      centre.managerUserId = requireString(input.managerUserId, "managerUserId");
-    }
-    if (input.latitude !== undefined) {
-      if (typeof input.latitude !== "number" || input.latitude < -90 || input.latitude > 90) {
-        throw new ValidationError("latitude must be between -90 and 90");
-      }
-      centre.latitude = input.latitude;
-    }
-    if (input.longitude !== undefined) {
-      if (typeof input.longitude !== "number" || input.longitude < -180 || input.longitude > 180) {
-        throw new ValidationError("longitude must be between -180 and 180");
-      }
-      centre.longitude = input.longitude;
-    }
+      input.status === undefined ? "ACTIVE" : input.status,
+      input.managerUserId,
+    );
 
     const activity = makeActivityLog({
       ...actor,
@@ -108,6 +135,68 @@ function createCentresRepository(dependencies) {
       },
       activityPut(tables.activityLogs, activity),
     ], "Centre already exists");
+    return centre;
+  }
+
+  async function createCentreProfile(input, managerUserId, actor) {
+    const ownerId = requireString(managerUserId, "managerUserId");
+    const owner = await getByKey(client, tables.users, { userId: ownerId });
+    if (
+      !owner
+      || owner.accountStatus !== "ACTIVE"
+      || owner.approvedRole !== "CENTRE"
+      || owner.centreId
+    ) {
+      throw new ConflictError("This centre account already has an assigned location or is no longer active");
+    }
+
+    if (await findCentreByManager(ownerId)) {
+      throw new ConflictError("A centre profile already exists for this account");
+    }
+
+    const centreId = id();
+    const createdAt = isoTimestamp(now);
+    const centre = centreRecord(input, centreId, createdAt, "INACTIVE", ownerId);
+    const activity = makeActivityLog({
+      ...actor,
+      eventType: "CENTRE_CREATED",
+      targetType: "CENTRE",
+      targetId: centreId,
+      summary: "Centre owner submitted a location profile for review",
+    }, dependencies);
+
+    await sendTransactionOrConflict(client, [
+      {
+        Put: {
+          TableName: tableName,
+          Item: centre,
+          ConditionExpression: "attribute_not_exists(#centreId)",
+          ExpressionAttributeNames: { "#centreId": "centreId" },
+        },
+      },
+      {
+        Update: {
+          TableName: tables.users,
+          Key: { userId: ownerId },
+          UpdateExpression: "SET #centreId = :centreId, #updatedAt = :updatedAt",
+          ConditionExpression: "#accountStatus = :active AND #approvedRole = :centre AND attribute_not_exists(#centreId)",
+          ExpressionAttributeNames: {
+            "#accountStatus": "accountStatus",
+            "#approvedRole": "approvedRole",
+            "#centreId": "centreId",
+            "#updatedAt": "updatedAt",
+          },
+          ExpressionAttributeValues: {
+            ":active": "ACTIVE",
+            ":centre": "CENTRE",
+            ":centreId": centreId,
+            ":updatedAt": createdAt,
+          },
+        },
+      },
+      activityPut(tables.activityLogs, activity),
+    ], "Centre profile already exists or the account was assigned another location");
+
     return centre;
   }
 
@@ -188,7 +277,14 @@ function createCentresRepository(dependencies) {
     return getCentre(current.centreId);
   }
 
-  return { createCentre, getCentre, listCentres, updateCentre };
+  return {
+    createCentre,
+    createCentreProfile,
+    getCentre,
+    getCentreProfile,
+    listCentres,
+    updateCentre,
+  };
 }
 
 module.exports = { createCentresRepository };

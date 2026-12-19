@@ -17,8 +17,10 @@ function sameSiteValue(environment) {
 }
 
 function cookieAttributes(environment, maxAge) {
-  const secure = environment.SESSION_COOKIE_SECURE !== "false";
-  const sameSite = sameSiteValue(environment);
+  const isLambda = Boolean(environment.AWS_LAMBDA_FUNCTION_NAME);
+  const isProduction = environment.NODE_ENV === "production" || isLambda;
+  const secure = isProduction || environment.SESSION_COOKIE_SECURE !== "false";
+  const sameSite = isProduction ? "None" : sameSiteValue(environment);
   const effectiveSameSite = sameSite === "None" && !secure ? "Lax" : sameSite;
   const pieces = ["Path=/", "HttpOnly", `SameSite=${effectiveSameSite}`];
   if (secure) pieces.push("Secure");

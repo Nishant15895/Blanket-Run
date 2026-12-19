@@ -27,7 +27,53 @@ function isCognitoError(error, name) {
   return Boolean(error && (error.name === name || error.Code === name));
 }
 
-function createCognitoService({ client, database, environment = process.env }) {
+function collectStrings(value, output = []) {
+  if (typeof value === "string") {
+    output.push(value);
+  } else if (value && typeof value === "object") {
+    for (const nestedValue of Object.values(value)) {
+      collectStrings(nestedValue, output);
+    }
+  }
+  return output;
+}
+
+function safeErrorMessage(error, sensitiveValues = []) {
+  let message = error && typeof error.message === "string"
+    ? error.message
+    : "Unknown error";
+
+  for (const value of new Set(sensitiveValues.filter((item) => item.length >= 2))) {
+    const escaped = value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    message = message.replace(new RegExp(escaped, "gi"), "[REDACTED]");
+  }
+
+  return message
+    .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, "[REDACTED_EMAIL]")
+    .replace(/\+?[0-9][0-9(). -]{6,}[0-9]/g, "[REDACTED_PHONE]")
+    .replace(/\b(password|passcode|otp|verification code|access token|refresh token|token|secret|authorization)\b\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi, "$1=[REDACTED]")
+    .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, "[REDACTED_TOKEN]")
+    .slice(0, 1000);
+}
+
+function logRegistrationError(logger, eventName, error, awsService, requestContext, sensitiveValues) {
+  const metadata = error && error.$metadata;
+  const serviceName = error && (error.awsService || error.service || error.$service);
+  const record = {
+    level: "ERROR",
+    event: eventName,
+    errorName: error && (error.name || error.Code) || "Error",
+    errorMessage: safeErrorMessage(error, sensitiveValues),
+    awsService: typeof serviceName === "string" ? serviceName : awsService,
+  };
+  if (metadata && typeof metadata.requestId === "string") {
+    record.awsRequestId = metadata.requestId;
+  }
+  if (requestContext) record.requestContext = requestContext;
+  logger.error(JSON.stringify(record));
+}
+
+function createCognitoService({ client, database, environment = process.env, logger = console }) {
   const clientId = environment.COGNITO_CLIENT_ID;
   const userPoolId = environment.COGNITO_USER_POOL_ID;
 
@@ -57,6 +103,21 @@ function createCognitoService({ client, database, environment = process.env }) {
     } catch (error) {
       if (isCognitoError(error, "UserNotFoundException")) return;
       throw error;
+    }
+  }
+
+  async function removeConfirmedRegistrationRecovery(email, requestContext, sensitiveValues) {
+    try {
+      await database.users.deleteRegistrationRecovery(email);
+    } catch (error) {
+      logRegistrationError(
+        logger,
+        "registration_recovery_cleanup_failed",
+        error,
+        "DynamoDB",
+        requestContext,
+        sensitiveValues,
+      );
     }
   }
 
@@ -208,15 +269,30 @@ function createCognitoService({ client, database, environment = process.env }) {
         registration,
       });
     } catch (databaseError) {
+      const sensitiveValues = [
+        ...collectStrings(input),
+        password,
+        result.UserSub,
+      ];
+      logRegistrationError(
+        logger,
+        "registration_recovery_save_failed",
+        databaseError,
+        "DynamoDB",
+        input.requestContext,
+        sensitiveValues,
+      );
+
       try {
         await deleteUser(result.UserSub);
       } catch (deleteError) {
-        console.error(
-          "Could not remove Cognito user after registration staging failed",
-          {
-            databaseErrorName: databaseError.name || "Error",
-            deleteErrorName: deleteError.name || "Error",
-          }
+        logRegistrationError(
+          logger,
+          "registration_cognito_cleanup_failed",
+          deleteError,
+          "CognitoIdentityProvider",
+          input.requestContext,
+          sensitiveValues,
         );
       }
 
@@ -233,7 +309,7 @@ function createCognitoService({ client, database, environment = process.env }) {
   }
 
   // STEP 2: Verify OTP and only then create the PENDING user.
-  async function confirmRegistration({ email, code }) {
+  async function confirmRegistration({ email, code, requestContext }) {
     requireClientId();
 
     const normalizedEmail = normalizeEmail(email);
@@ -290,8 +366,10 @@ function createCognitoService({ client, database, environment = process.env }) {
           existingUser.email === normalizedEmail &&
           existingUser.requestedRole === recovery.requestedRole
         ) {
-          await database.users.deleteRegistrationRecovery(
-            normalizedEmail
+          await removeConfirmedRegistrationRecovery(
+            normalizedEmail,
+            requestContext,
+            [...collectStrings(recovery), confirmationCode],
           );
 
           return {
@@ -325,10 +403,18 @@ function createCognitoService({ client, database, environment = process.env }) {
           : {}),
       });
     } catch (error) {
-      console.error("Failed to create pending user after OTP verification", {
-        email: normalizedEmail,
-        errorName: error.name || "Error",
-      });
+      logRegistrationError(
+        logger,
+        "registration_pending_user_create_failed",
+        error,
+        "DynamoDB",
+        requestContext,
+        [
+          ...collectStrings(recovery),
+          normalizedEmail,
+          confirmationCode,
+        ],
+      );
 
       // Keep the recovery record so the registration is not lost.
       throw new HttpError(
@@ -337,8 +423,12 @@ function createCognitoService({ client, database, environment = process.env }) {
       );
     }
 
-    // Remove temporary registration data only after user creation.
-    await database.users.deleteRegistrationRecovery(normalizedEmail);
+    // Keep an already-persisted account successful if recovery cleanup is temporarily unavailable.
+    await removeConfirmedRegistrationRecovery(
+      normalizedEmail,
+      requestContext,
+      [...collectStrings(recovery), confirmationCode],
+    );
 
     return {
       user,
