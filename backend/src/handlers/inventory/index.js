@@ -4,6 +4,7 @@ const { ValidationError } = require("../../database/errors");
 const { ForbiddenError, HttpError } = require("../../utils/errors");
 const { actorFrom } = require("../../auth/authenticate");
 const { encodeCursor, readPage } = require("../../utils/http");
+const { donationReceiptConfirmedEmail } = require("../../services/email");
 const { pageResult } = require("../donations");
 
 async function getActiveCentre(database, identity) {
@@ -19,7 +20,23 @@ async function getActiveCentre(database, identity) {
   return centre;
 }
 
-function createInventoryRoutes({ database }) {
+function createInventoryRoutes({ database, emailService }) {
+  async function notifyReceiptConfirmed({ donation, task }) {
+    if (!donation) return;
+    if (donation.donorUserId) {
+      await emailService.notifySafely("centre_receipt_confirmed_donor", async () => {
+        const donor = await database.users.getUser(donation.donorUserId);
+        return [donationReceiptConfirmedEmail(donor, donation, "DONOR")];
+      });
+    }
+    if (task && task.volunteerUserId) {
+      await emailService.notifySafely("centre_receipt_confirmed_volunteer", async () => {
+        const volunteer = await database.users.getUser(task.volunteerUserId);
+        return [donationReceiptConfirmedEmail(volunteer, donation, "VOLUNTEER")];
+      });
+    }
+  }
+
   return [
     {
       method: "GET",
@@ -130,13 +147,15 @@ function createInventoryRoutes({ database }) {
       roles: ["CENTRE"],
       run: async ({ body, params, identity }) => {
         const centre = await getActiveCentre(database, identity);
+        const result = await database.tasks.confirmDonationReceipt({
+          taskId: params.taskId,
+          centreId: centre.centreId,
+          actualReceivedQty: body.actualReceivedQty,
+          actor: actorFrom(identity),
+        });
+        await notifyReceiptConfirmed(result);
         return {
-          data: await database.tasks.confirmDonationReceipt({
-            taskId: params.taskId,
-            centreId: centre.centreId,
-            actualReceivedQty: body.actualReceivedQty,
-            actor: actorFrom(identity),
-          }),
+          data: result,
           message: "Donation receipt confirmed",
         };
       },
@@ -206,22 +225,26 @@ function createInventoryRoutes({ database }) {
           throw new HttpError(409, "The volunteer must mark the donation delivered before receipt confirmation");
         }
         if (pickupTask?.status === "AWAITING_CENTRE_CONFIRMATION") {
+          const result = await database.tasks.confirmDonationReceipt({
+            taskId: pickupTask.taskId,
+            centreId: centre.centreId,
+            actualReceivedQty: body.actualReceivedQty,
+            actor: actorFrom(identity),
+          });
+          await notifyReceiptConfirmed(result);
           return {
-            data: await database.tasks.confirmDonationReceipt({
-              taskId: pickupTask.taskId,
-              centreId: centre.centreId,
-              actualReceivedQty: body.actualReceivedQty,
-              actor: actorFrom(identity),
-            }),
+            data: result,
             message: "Donation receipt confirmed",
           };
         }
+        const receivedDonation = await database.donations.confirmReceived({
+          donationId: donation.donationId,
+          actualReceivedQty: body.actualReceivedQty,
+          actor: actorFrom(identity),
+        });
+        await notifyReceiptConfirmed({ donation: receivedDonation });
         return {
-          data: await database.donations.confirmReceived({
-            donationId: donation.donationId,
-            actualReceivedQty: body.actualReceivedQty,
-            actor: actorFrom(identity),
-          }),
+          data: receivedDonation,
           message: "Donation receipt confirmed",
         };
       },

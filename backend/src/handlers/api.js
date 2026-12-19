@@ -3,6 +3,7 @@
 const { createDatabase } = require("../database");
 const { createAuthenticator, requireRoles } = require("../auth/authenticate");
 const { createCognitoService } = require("../services/cognito");
+const { createEmailService } = require("../services/email");
 const { createUploadService } = require("../services/s3Uploads");
 const { createAdminRoutes } = require("./admin");
 const { createAuthRoutes } = require("./auth");
@@ -79,13 +80,26 @@ function createHandler(options = {}) {
     presign: options.presign,
     id: options.id,
   });
+  const emailService = options.emailService || createEmailService({
+    client: options.sesClient || aws.sesClient,
+    environment,
+    logger,
+  });
   const authenticate = createAuthenticator({
     users: database.users,
     environment,
     verifyToken: options.verifyToken,
   });
 
-  const routeContext = { database, cognito, uploads, environment, verifyToken: options.verifyToken };
+  const routeContext = {
+    database,
+    cognito,
+    uploads,
+    emailService,
+    environment,
+    logger,
+    verifyToken: options.verifyToken,
+  };
   const routes = [
     ...createAuthRoutes(routeContext),
     ...createAdminRoutes(routeContext),

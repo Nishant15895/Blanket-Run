@@ -8,6 +8,12 @@ const {
 const { TASK_STATUSES } = require("../../database/tasks");
 const { REQUEST_STATUSES } = require("../../database/requests");
 const { USER_STATUSES } = require("../../database/users");
+const {
+  donationApprovedEmail,
+  donationRejectedEmail,
+  registrationApprovedEmail,
+  registrationRejectedEmail,
+} = require("../../services/email");
 const { HttpError } = require("../../utils/errors");
 const { encodeCursor, readPage } = require("../../utils/http");
 
@@ -59,7 +65,7 @@ async function countStatuses(statuses, fetchPage) {
   return { counts: result, truncated };
 }
 
-function createAdminRoutes({ database }) {
+function createAdminRoutes({ database, emailService }) {
   return [
     {
       method: "GET",
@@ -169,15 +175,19 @@ function createAdminRoutes({ database }) {
         if (!["DONOR", "VOLUNTEER", "CENTRE"].includes(approvedRole)) {
           throw new HttpError(400, "Public registration approval cannot provision an ADMIN role");
         }
+        const user = await database.users.updateAccountStatus({
+          userId: target.userId,
+          expectedStatus: "PENDING",
+          status: "ACTIVE",
+          approvedRole,
+          centreId: body.centreId,
+          reviewedBy: identity.user.userId,
+        });
+        await emailService.notifySafely("registration_approved", async () => [
+          registrationApprovedEmail(user),
+        ]);
         return {
-          data: await database.users.updateAccountStatus({
-            userId: target.userId,
-            expectedStatus: "PENDING",
-            status: "ACTIVE",
-            approvedRole,
-            centreId: body.centreId,
-            reviewedBy: identity.user.userId,
-          }),
+          data: user,
           message: "Registration approved",
         };
       },
@@ -186,16 +196,19 @@ function createAdminRoutes({ database }) {
       method: "PATCH",
       pattern: "/admin/users/:userId/reject",
       roles: ["ADMIN"],
-      run: async ({ body, params, identity }) => ({
-        data: await database.users.updateAccountStatus({
+      run: async ({ body, params, identity }) => {
+        const user = await database.users.updateAccountStatus({
           userId: params.userId,
           expectedStatus: "PENDING",
           status: "REJECTED",
           reviewedBy: identity.user.userId,
           rejectionReason: body.reason,
-        }),
-        message: "Registration rejected",
-      }),
+        });
+        await emailService.notifySafely("registration_rejected", async () => [
+          registrationRejectedEmail(user),
+        ]);
+        return { data: user, message: "Registration rejected" };
+      },
     },
     {
       method: "PATCH",
@@ -276,20 +289,35 @@ function createAdminRoutes({ database }) {
               actor: actorFrom(identity),
               changes: body.changes || {},
             });
+            await emailService.notifySafely("donation_approved", async () => {
+              const donor = result.donation && result.donation.donorUserId
+                ? await database.users.getUser(result.donation.donorUserId)
+                : null;
+              return [donationApprovedEmail(donor, result.donation)];
+            });
             return {
               data: result.donation,
               message: "Donation approved and pickup task created",
             };
           }
         }
+        const updatedDonation = await database.donations.updateStatus({
+          donationId: donation.donationId,
+          expectedStatus: donation.status,
+          status: body.status,
+          changes: body.changes || {},
+          actor: actorFrom(identity),
+        });
+        if (body.status === "REJECTED") {
+          await emailService.notifySafely("donation_rejected", async () => {
+            const donor = updatedDonation.donorUserId
+              ? await database.users.getUser(updatedDonation.donorUserId)
+              : null;
+            return [donationRejectedEmail(donor, updatedDonation)];
+          });
+        }
         return {
-          data: await database.donations.updateStatus({
-            donationId: donation.donationId,
-            expectedStatus: donation.status,
-            status: body.status,
-            changes: body.changes || {},
-            actor: actorFrom(identity),
-          }),
+          data: updatedDonation,
           message: "Donation status updated",
         };
       },
