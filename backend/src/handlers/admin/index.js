@@ -335,6 +335,29 @@ function createAdminRoutes({ database }) {
     },
     {
       method: "GET",
+      pattern: "/admin/tasks",
+      roles: ["ADMIN"],
+      run: async ({ event }) => {
+        const query = event.queryStringParameters || {};
+        if (!query.status) throw new HttpError(400, "status is required");
+        return {
+          data: pageResult(await database.tasks.listDetailedByStatus({
+            status: query.status,
+            ...readPage(event),
+          })),
+        };
+      },
+    },
+    {
+      method: "GET",
+      pattern: "/admin/tasks/discrepancies",
+      roles: ["ADMIN"],
+      run: async ({ event }) => ({
+        data: pageResult(await database.tasks.listDiscrepancies(readPage(event))),
+      }),
+    },
+    {
+      method: "GET",
       pattern: "/admin/centres",
       roles: ["ADMIN"],
       run: async ({ event }) => ({

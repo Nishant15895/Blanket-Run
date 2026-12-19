@@ -155,6 +155,7 @@ Example:
 | `photoUrls` | list of strings | no | Store stable S3 object keys, not expiring presigned URLs; validate count, ownership, and size at upload. |
 | `pickupAddress` | string or map | yes | Validate required address fields. |
 | `preferredCentreId` | string | yes | Must reference an active centre. |
+| `pickupTaskId` | string | no | Reference to the pickup task created for this donation; refreshed if an eligible pickup is reassigned. |
 | `status` | string enum | yes | `PENDING`, `APPROVED`, `PICKUP_ASSIGNED`, `PICKED_UP`, `RECEIVED`, `REJECTED`, `CANCELLED`. |
 | `statusCreatedAt` | string | yes | Derived; update whenever status changes. |
 | `actualReceivedQty` | number | no | Non-negative safe integer no greater than `quantity`; set when the centre confirms receipt. |
@@ -275,6 +276,8 @@ Example:
 - `volunteer-status-created-index`: PK `volunteerUserId`, SK `statusCreatedAt`. Sparse for unassigned tasks; query assigned/completed tasks for a volunteer, optionally by status prefix.
 - `centre-status-created-index`: PK `centreId`, SK `statusCreatedAt`. Query a centre’s tasks by status prefix.
 
+The existing table keys and GSIs are unchanged. List queries hydrate task records from the base table when they need attributes not included in an index projection.
+
 | Attribute | Type | Required | Validation / meaning |
 |---|---|---:|---|
 | `taskId` | string | yes | Immutable UUID. |
@@ -282,12 +285,15 @@ Example:
 | `relatedRecordId` | string | yes | Donation or request identifier. Interpret with `taskType`; validate referenced record. |
 | `centreId` | string | yes | Centre reference. |
 | `volunteerUserId` | string | no | Missing while open; set atomically when claimed. |
-| `status` | string enum | yes | `OPEN`, `CLAIMED`, `IN_PROGRESS`, `COMPLETED`, `CANCELLED`. |
+| `status` | string enum | yes | `OPEN`, `CLAIMED`, `IN_PROGRESS`, `PICKED_UP`, `AWAITING_CENTRE_CONFIRMATION`, `COMPLETED`, `CANCELLED`. |
 | `statusCreatedAt` | string | yes | Derived `${status}#${createdAt}#${taskId}`; update with status. |
 | `locations` | map | yes | Validated pickup/delivery location data appropriate to `taskType`. |
 | `quantity` | number | no | Positive safe integer when the task handles a quantity. |
 | `createdAt`, `updatedAt` | string timestamp | yes | UTC ISO-8601. |
-| `completedAt` | string timestamp | no | Set only when completed. |
+| `pickedUpAt`, `deliveredAt`, `receivedAt` | string timestamp | no | Set at the corresponding donation-pickup confirmation. |
+| `pickedUpByUserId`, `deliveredByUserId`, `receivedByUserId` | string | no | Authenticated volunteer or centre manager responsible for each confirmation. |
+| `discrepancy` | map | no | Centre-reported expected/actual quantity, description, timestamp, reporter, and OPEN review status; retained for administrator review. |
+| `completedAt` | string timestamp | no | Set when a delivery task is completed or the centre confirms a donation pickup. |
 
 Example:
 

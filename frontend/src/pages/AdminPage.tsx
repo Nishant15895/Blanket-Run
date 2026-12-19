@@ -6,6 +6,7 @@ import {
   HeartHandshake,
   Mail,
   Truck,
+  TriangleAlert,
   UserCheck,
   Users,
   Warehouse,
@@ -15,12 +16,14 @@ import {
 import { useToast } from '../context/toast'
 import {
   getAdminDashboard,
+  listAdminPickupDiscrepancies,
   listCentres,
   listRegistrations,
   listUsers,
   reviewUser,
   type AdminDashboardData,
   type AdminCentre,
+  type PickupTaskRecord,
 } from '../services/authClient'
 import { friendlyMessage } from '../services/errors'
 import { ROLE_LABELS, type AccountStatus, type Role, type User } from '../types'
@@ -37,11 +40,22 @@ const TABS: { key: RegistrationTab; label: string }[] = [
   { key: 'REJECTED', label: 'Rejected' },
 ]
 
+const MONITORED_TASK_STATUSES = [
+  'OPEN',
+  'CLAIMED',
+  'IN_PROGRESS',
+  'PICKED_UP',
+  'AWAITING_CENTRE_CONFIRMATION',
+  'COMPLETED',
+  'CANCELLED',
+] as const
+
 export default function AdminPage() {
   const [users, setUsers] = useState<User[] | null>(null)
   const [registrations, setRegistrations] = useState<User[]>([])
   const [centres, setCentres] = useState<AdminCentre[]>([])
   const [dashboard, setDashboard] = useState<AdminDashboardData | null>(null)
+  const [pickupDiscrepancies, setPickupDiscrepancies] = useState<PickupTaskRecord[]>([])
   const [error, setError] = useState('')
   const [tab, setTab] = useState<RegistrationTab>('PENDING')
 
@@ -51,12 +65,14 @@ export default function AdminPage() {
       listRegistrations('PENDING'),
       listCentres(),
       getAdminDashboard(),
+      listAdminPickupDiscrepancies(),
     ])
-      .then(([userList, registrationList, centreList, dashboardData]) => {
+      .then(([userList, registrationList, centreList, dashboardData, discrepancies]) => {
         setUsers(userList)
         setRegistrations(registrationList)
         setCentres(centreList)
         setDashboard(dashboardData)
+        setPickupDiscrepancies(discrepancies)
         setError('')
       })
       .catch((err: unknown) => {
@@ -139,6 +155,55 @@ export default function AdminPage() {
           Some statistics may be incomplete because the backend result was truncated.
         </p>
       )}
+
+      <section className="card admin-task-monitor">
+        <header className="card-header">
+          <div>
+            <h2>Pickup and delivery oversight</h2>
+            <p className="muted">Live task counts and receipt issues requiring review.</p>
+          </div>
+        </header>
+        <dl className="need-numbers admin-task-status-grid">
+          {MONITORED_TASK_STATUSES.map((status) => (
+            <div key={status}>
+              <dt>{status.replaceAll('_', ' ')}</dt>
+              <dd>{dashboard.tasks[status] ?? 0}</dd>
+            </div>
+          ))}
+        </dl>
+
+        <div className="admin-discrepancy-list">
+          <h3><TriangleAlert size={18} /> Receipt discrepancies</h3>
+          {pickupDiscrepancies.length === 0 ? (
+            <p className="muted">There are no reported receipt discrepancies.</p>
+          ) : (
+            pickupDiscrepancies.map((task) => (
+              <article className="admin-discrepancy-card" key={task.taskId}>
+                <header className="card-header">
+                  <div>
+                    <strong>Donation {task.relatedRecordId}</strong>
+                    <small>Task {task.taskId} · Centre {task.centreId}</small>
+                  </div>
+                  <span className={`status-badge status-${task.status.toLowerCase()}`}>
+                    {task.status.replaceAll('_', ' ')}
+                  </span>
+                </header>
+                <p>{task.discrepancy?.description}</p>
+                <p className="muted">
+                  Expected {task.discrepancy?.expectedQty}; received {task.discrepancy?.actualReceivedQty}
+                  {' · '}Reported {task.discrepancy?.reportedAt
+                    ? new Date(task.discrepancy.reportedAt).toLocaleString()
+                    : '—'}
+                </p>
+                <p className="muted">
+                  Volunteer {task.volunteerUserId ?? '—'}
+                  {' · '}Reported by centre manager {task.discrepancy?.reportedByUserId ?? '—'}
+                </p>
+              </article>
+            ))
+          )}
+        </div>
+      </section>
 
       <header className="page-header">
         <div>

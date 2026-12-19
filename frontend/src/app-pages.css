@@ -62,6 +62,9 @@
 .status-picked_up { background: var(--warning-bg); color: var(--warning); }
 .status-delivered { background: var(--info-bg); color: var(--info); }
 .status-released { background: var(--surface-2); color: var(--text-muted); }
+.status-in_progress, .status-awaiting_centre_confirmation { background: var(--info-bg); color: var(--info); }
+.status-completed { background: var(--success-bg); color: var(--success); }
+.status-cancelled { background: var(--danger-bg); color: var(--danger); }
 
 .pill { display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 999px; background: var(--info-bg); color: var(--info); font-size: 13px; font-weight: 700; white-space: nowrap; }
 .pill-success { background: var(--success-bg); color: var(--success); }
@@ -141,6 +144,26 @@
 .need-hint { padding: 10px 12px; border-radius: 10px; background: var(--success-bg); color: var(--success); font-size: 14px; font-weight: 600; }
 .need-hint.warn { background: var(--warning-bg); color: var(--warning); }
 .claimed-by { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; color: var(--text-muted); font-size: 14px; }
+.centre-pickup-panel { margin-bottom: 24px; }
+.centre-arrival-notifications { display: flex; flex-direction: column; gap: 10px; }
+.centre-arrival-notifications h3, .centre-pickup-heading { display: flex; align-items: center; gap: 8px; color: var(--heading); font-size: 17px; }
+.centre-pickup-heading { justify-content: space-between; margin: 18px 0 12px; }
+.centre-pickup-task { align-self: stretch; }
+.centre-pickup-field { display: flex; flex-direction: column; gap: 6px; color: var(--text); font-size: 14px; font-weight: 650; }
+.centre-pickup-field input, .centre-pickup-field textarea { width: 100%; box-sizing: border-box; padding: 10px 12px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-2); color: var(--text); font: inherit; }
+.centre-pickup-field textarea { min-height: 76px; resize: vertical; }
+.centre-receipt-history { display: flex; flex-direction: column; gap: 8px; }
+.centre-receipt-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); }
+.centre-receipt-row > div { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.centre-receipt-row small { color: var(--text-muted); }
+.admin-task-monitor { margin-bottom: 24px; }
+.admin-task-status-grid { grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); }
+.admin-discrepancy-list { display: flex; flex-direction: column; gap: 12px; padding-top: 16px; border-top: 1px solid var(--border); }
+.admin-discrepancy-list > h3 { display: flex; align-items: center; gap: 8px; color: var(--heading); font-size: 17px; }
+.admin-discrepancy-card { display: flex; flex-direction: column; gap: 8px; padding: 14px; border: 1px solid var(--warning); border-radius: 12px; background: var(--warning-bg); }
+.admin-discrepancy-card .card-header { align-items: center; }
+.admin-discrepancy-card .card-header > div { display: flex; flex-direction: column; gap: 3px; }
+.admin-discrepancy-card small { color: var(--text-muted); }
 
 /* ── My route ───────────────────────────────────────────────────────────── */
 .stop-card.attention { border-color: var(--warning); box-shadow: 0 0 0 1px var(--warning), var(--shadow); }

@@ -31,7 +31,7 @@ function createVolunteerRoutes({ database }) {
       pattern: "/volunteer/tasks/available",
       roles: ["VOLUNTEER"],
       run: async ({ event }) => ({
-        data: pageResult(await database.tasks.listByStatus({
+        data: pageResult(await database.tasks.listDetailedByStatus({
           status: "OPEN",
           ...readPage(event),
         })),
@@ -42,7 +42,12 @@ function createVolunteerRoutes({ database }) {
       pattern: "/volunteer/tasks/assigned",
       roles: ["VOLUNTEER"],
       run: async ({ event, identity }) => ({
-        data: await listForStatuses(identity, event, ["CLAIMED", "IN_PROGRESS"]),
+        data: await listForStatuses(identity, event, [
+          "CLAIMED",
+          "IN_PROGRESS",
+          "PICKED_UP",
+          "AWAITING_CENTRE_CONFIRMATION",
+        ]),
       }),
     },
     {
@@ -86,22 +91,35 @@ function createVolunteerRoutes({ database }) {
               message: "Delivery started",
             };
           }
+          throw new ValidationError("Donation pickup tasks require explicit pickup confirmation");
+        }
+        if (body.status === "PICKED_UP") {
+          if (task.taskType !== "DONATION_PICKUP") {
+            throw new ValidationError("Only donation pickup tasks can be confirmed as picked up");
+          }
           return {
-            data: await database.tasks.updateStatus({
+            data: await database.tasks.confirmDonationPickup({
               taskId: task.taskId,
-              expectedStatus: task.status,
-              status: "IN_PROGRESS",
               actor,
             }),
-            message: "Task started",
+            message: "Donation pickup confirmed",
+          };
+        }
+        if (body.status === "AWAITING_CENTRE_CONFIRMATION") {
+          if (task.taskType !== "DONATION_PICKUP") {
+            throw new ValidationError("Only donation pickup tasks can be marked delivered to a centre");
+          }
+          return {
+            data: await database.tasks.markDonationDelivered({
+              taskId: task.taskId,
+              actor,
+            }),
+            message: "Donation delivered; awaiting centre confirmation",
           };
         }
         if (body.status === "COMPLETED") {
           if (task.taskType === "DONATION_PICKUP") {
-            return {
-              data: await database.tasks.completeDonationPickup({ taskId: task.taskId, actor }),
-              message: "Pickup completed",
-            };
+            throw new ValidationError("Only the assigned centre can confirm receipt of a donation pickup");
           }
           if (task.taskType === "DONATION_DELIVERY") {
             return {
@@ -122,7 +140,9 @@ function createVolunteerRoutes({ database }) {
             message: "Pickup task cancelled and donation returned to approved status",
           };
         }
-        throw new ValidationError("status must be IN_PROGRESS, COMPLETED, or CANCELLED");
+        throw new ValidationError(
+          "status must be PICKED_UP, AWAITING_CENTRE_CONFIRMATION, IN_PROGRESS, COMPLETED, or CANCELLED"
+        );
       },
     },
   ];

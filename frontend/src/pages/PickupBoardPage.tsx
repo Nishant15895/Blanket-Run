@@ -1,10 +1,17 @@
 
 import { useCallback, useEffect, useState } from 'react'
-import { ArrowRight, ClipboardList, Hand, MapPin, RefreshCw } from 'lucide-react'
+import { ArrowRight, CheckCircle2, ClipboardList, Hand, MapPin, RefreshCw } from 'lucide-react'
 import { apiRequest } from '../services/api'
 import { useToast } from '../context/toast'
 
-type TaskStatus = 'OPEN' | 'CLAIMED' | 'IN_PROGRESS' | 'COMPLETED' | 'CANCELLED'
+type TaskStatus =
+  | 'OPEN'
+  | 'CLAIMED'
+  | 'IN_PROGRESS'
+  | 'PICKED_UP'
+  | 'AWAITING_CENTRE_CONFIRMATION'
+  | 'COMPLETED'
+  | 'CANCELLED'
 type TaskType = 'DONATION_PICKUP' | 'DONATION_DELIVERY'
 
 interface VolunteerTask {
@@ -16,6 +23,9 @@ interface VolunteerTask {
   volunteerUserId?: string
   quantity?: number
   locations?: Record<string, unknown>
+  pickedUpAt?: string
+  deliveredAt?: string
+  receivedAt?: string
   createdAt: string
   updatedAt: string
 }
@@ -129,14 +139,23 @@ export default function PickupBoardPage() {
     }
   }
 
-  async function updateTask(task: VolunteerTask, status: 'IN_PROGRESS' | 'COMPLETED') {
+  async function updateTask(
+    task: VolunteerTask,
+    status: 'IN_PROGRESS' | 'PICKED_UP' | 'AWAITING_CENTRE_CONFIRMATION' | 'COMPLETED'
+  ) {
     setBusyId(task.taskId)
     try {
       await apiRequest(`/volunteer/tasks/${encodeURIComponent(task.taskId)}/status`, {
         method: 'PATCH',
         body: JSON.stringify({ status }),
       })
-      toast.show('success', status === 'IN_PROGRESS' ? 'Task started.' : 'Task completed.')
+      const message = {
+        IN_PROGRESS: 'Delivery task started.',
+        PICKED_UP: 'Donation pickup confirmed.',
+        AWAITING_CENTRE_CONFIRMATION: 'Donation delivered; the centre was notified.',
+        COMPLETED: 'Delivery task completed.',
+      }[status]
+      toast.show('success', message)
       setLoading(true)
       setError('')
       await loadTasks()
@@ -214,7 +233,7 @@ export default function PickupBoardPage() {
                   <p className="muted">Task ID: {task.taskId}</p>
                 </div>
                 <span className={`status-badge status-${task.status.toLowerCase()}`}>
-                  {task.status.replace('_', ' ')}
+                  {task.status.replaceAll('_', ' ')}
                 </span>
               </header>
 
@@ -245,7 +264,37 @@ export default function PickupBoardPage() {
                 </button>
               )}
 
-              {tab === 'assigned' && task.status === 'CLAIMED' && (
+              {tab === 'assigned'
+                && task.status === 'CLAIMED'
+                && task.taskType === 'DONATION_PICKUP' && (
+                <button
+                  className="btn btn-primary btn-block"
+                  type="button"
+                  disabled={busyId !== null}
+                  onClick={() => void updateTask(task, 'PICKED_UP')}
+                >
+                  <CheckCircle2 size={18} />
+                  {busyId === task.taskId ? 'Updating...' : 'Confirm Pickup'}
+                </button>
+              )}
+
+              {tab === 'assigned'
+                && task.status === 'PICKED_UP'
+                && task.taskType === 'DONATION_PICKUP' && (
+                <button
+                  className="btn btn-primary btn-block"
+                  type="button"
+                  disabled={busyId !== null}
+                  onClick={() => void updateTask(task, 'AWAITING_CENTRE_CONFIRMATION')}
+                >
+                  <ArrowRight size={18} />
+                  {busyId === task.taskId ? 'Updating...' : 'Mark as Delivered'}
+                </button>
+              )}
+
+              {tab === 'assigned'
+                && task.status === 'CLAIMED'
+                && task.taskType === 'DONATION_DELIVERY' && (
                 <button
                   className="btn btn-primary btn-block"
                   type="button"
@@ -256,7 +305,9 @@ export default function PickupBoardPage() {
                 </button>
               )}
 
-              {tab === 'assigned' && task.status === 'IN_PROGRESS' && (
+              {tab === 'assigned'
+                && task.status === 'IN_PROGRESS'
+                && task.taskType === 'DONATION_DELIVERY' && (
                 <button
                   className="btn btn-primary btn-block"
                   type="button"
@@ -264,8 +315,14 @@ export default function PickupBoardPage() {
                   onClick={() => void updateTask(task, 'COMPLETED')}
                 >
                   <ArrowRight size={18} />
-                  {busyId === task.taskId ? 'Updating...' : 'Complete task'}
+                  {busyId === task.taskId ? 'Updating...' : 'Mark as Delivered'}
                 </button>
+              )}
+
+              {tab === 'assigned' && task.status === 'AWAITING_CENTRE_CONFIRMATION' && (
+                <p className="need-hint">
+                  Delivered. Awaiting centre confirmation; no further volunteer action is needed.
+                </p>
               )}
             </article>
           ))}

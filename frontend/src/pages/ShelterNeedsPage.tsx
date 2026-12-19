@@ -13,6 +13,7 @@ import {
 } from '../services/authClient'
 import { friendlyMessage } from '../services/errors'
 import { EmptyState, ErrorState, LoadingState } from '../components/common/States'
+import CentrePickupConfirmations from '../components/dashboard/CentrePickupConfirmations'
 
 const categories = [
   { value: 'BLANKET', label: 'Blankets' },
@@ -211,6 +212,10 @@ export default function ShelterNeedsPage() {
             {user.centreId ? 'View centre profile' : 'Create centre profile'}
           </button>
         </section>
+      )}
+
+      {isAssignedCentre && centreStatus === 'ACTIVE' && (
+        <CentrePickupConfirmations />
       )}
 
       {awaitingCentreActivation ? (
