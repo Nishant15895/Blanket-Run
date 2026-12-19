@@ -1,5 +1,5 @@
 
-import { useEffect, useMemo, useState, type FormEvent } from 'react'
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react'
 import { CheckCircle2 } from 'lucide-react'
 import { apiRequest } from '../services/api'
 
@@ -51,6 +51,27 @@ const categories = [
 ]
 
 const conditions = ['NEW', 'GOOD', 'FAIR', 'POOR']
+const MAX_IMAGE_COUNT = 10
+const MAX_IMAGE_SIZE_BYTES = 10 * 1024 * 1024
+const ALLOWED_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp'])
+
+type SelectedImage = {
+  file: File
+  previewUrl: string
+  progress: number
+  status: 'ready' | 'requesting' | 'uploading' | 'uploaded' | 'failed'
+  objectKey?: string
+}
+
+type DonationUploadResponse = {
+  data?: {
+    uploadUrl?: string
+    objectKey?: string
+    contentType?: string
+    sizeBytes?: number
+  }
+  message?: string
+}
 
 const statusLabels: Record<DonationStatus, string> = {
   PENDING: 'Pending review',
@@ -88,6 +109,46 @@ function formatDate(value: string) {
   return new Date(value).toLocaleDateString()
 }
 
+function formatFileSize(sizeBytes: number) {
+  return `${(sizeBytes / (1024 * 1024)).toFixed(2)} MB`
+}
+
+function uploadFileToS3(
+  uploadUrl: string,
+  file: File,
+  onProgress: (progress: number) => void
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const request = new XMLHttpRequest()
+    request.open('PUT', uploadUrl)
+    request.withCredentials = false
+    request.setRequestHeader('Content-Type', file.type)
+    request.upload.addEventListener('progress', (event) => {
+      if (event.lengthComputable) {
+        onProgress(Math.round((event.loaded / event.total) * 100))
+      }
+    })
+    request.addEventListener('load', () => {
+      if (request.status >= 200 && request.status < 300) {
+        resolve()
+      } else {
+        reject(new Error(`Storage returned HTTP ${request.status}.`))
+      }
+    })
+    request.addEventListener('error', () => {
+      reject(new Error('Could not reach image storage. Check the connection and storage CORS settings.'))
+    })
+    request.addEventListener('abort', () => {
+      reject(new Error('The image upload was interrupted.'))
+    })
+    request.addEventListener('timeout', () => {
+      reject(new Error('The image upload timed out.'))
+    })
+    request.timeout = 120_000
+    request.send(file)
+  })
+}
+
 export default function DashboardPage() {
   const [donations, setDonations] = useState<Donation[]>([])
   const [centres, setCentres] = useState<Centre[]>([])
@@ -103,6 +164,13 @@ export default function DashboardPage() {
   const [preferredCentreId, setPreferredCentreId] = useState('')
   const [pickupAddress, setPickupAddress] = useState('')
   const [description, setDescription] = useState('')
+  const [selectedImages, setSelectedImages] = useState<SelectedImage[]>([])
+  const previewUrls = useRef(new Set<string>())
+
+  useEffect(() => () => {
+    previewUrls.current.forEach((url) => URL.revokeObjectURL(url))
+    previewUrls.current.clear()
+  }, [])
 
   async function fetchDashboard() {
     const [donationResult, centreResult] = await Promise.all([
@@ -165,6 +233,49 @@ export default function DashboardPage() {
     completed: donations.filter((d) => d.status === 'RECEIVED').length,
   }), [donations])
 
+  function updateSelectedImage(previewUrl: string, changes: Partial<SelectedImage>) {
+    setSelectedImages((current) => current.map((image) =>
+      image.previewUrl === previewUrl ? { ...image, ...changes } : image
+    ))
+  }
+
+  function handleImageSelection(event: ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(event.currentTarget.files ?? [])
+    event.currentTarget.value = ''
+    if (files.length === 0) return
+
+    const additions: SelectedImage[] = []
+    const issues: string[] = []
+    let remainingSlots = MAX_IMAGE_COUNT - selectedImages.length
+
+    for (const file of files) {
+      if (!ALLOWED_IMAGE_TYPES.has(file.type)) {
+        issues.push(`${file.name}: choose a JPEG, PNG, or WebP image.`)
+      } else if (file.size < 1 || file.size > MAX_IMAGE_SIZE_BYTES) {
+        issues.push(`${file.name}: image size must be no more than 10 MB.`)
+      } else if (remainingSlots <= 0) {
+        issues.push(`You can attach up to ${MAX_IMAGE_COUNT} images.`)
+      } else {
+        const previewUrl = URL.createObjectURL(file)
+        previewUrls.current.add(previewUrl)
+        additions.push({ file, previewUrl, progress: 0, status: 'ready' })
+        remainingSlots -= 1
+      }
+    }
+
+    if (additions.length > 0) {
+      setSelectedImages((current) => [...current, ...additions])
+    }
+    setError(issues.join(' '))
+    setMessage('')
+  }
+
+  function removeSelectedImage(previewUrl: string) {
+    URL.revokeObjectURL(previewUrl)
+    previewUrls.current.delete(previewUrl)
+    setSelectedImages((current) => current.filter((image) => image.previewUrl !== previewUrl))
+  }
+
   async function submitDonation(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     setError('')
@@ -178,6 +289,66 @@ export default function DashboardPage() {
     setSubmitting(true)
 
     try {
+      const photoUrls: string[] = []
+      for (const image of selectedImages) {
+        if (image.objectKey) {
+          photoUrls.push(image.objectKey)
+          continue
+        }
+
+        updateSelectedImage(image.previewUrl, { status: 'requesting', progress: 0 })
+        try {
+          const result = await apiRequest<DonationUploadResponse>('/donations/uploads', {
+            method: 'POST',
+            body: JSON.stringify({
+              contentType: image.file.type,
+              sizeBytes: image.file.size,
+            }),
+          })
+          const upload = result.data
+          if (
+            !upload
+            || typeof upload.uploadUrl !== 'string'
+            || typeof upload.objectKey !== 'string'
+            || typeof upload.contentType !== 'string'
+            || typeof upload.sizeBytes !== 'number'
+          ) {
+            throw new Error(result.message || 'The upload URL response was invalid.')
+          }
+          if (
+            upload.contentType !== image.file.type
+            || upload.sizeBytes !== image.file.size
+            || !upload.objectKey.startsWith('donations/')
+            || /^https?:\/\//i.test(upload.objectKey)
+          ) {
+            throw new Error('The upload details did not match the selected image.')
+          }
+          const uploadUrl = new URL(upload.uploadUrl)
+          if (uploadUrl.protocol !== 'https:' && uploadUrl.protocol !== 'http:') {
+            throw new Error('The upload URL used an unsupported protocol.')
+          }
+
+          updateSelectedImage(image.previewUrl, { status: 'uploading' })
+          await uploadFileToS3(upload.uploadUrl, image.file, (progress) => {
+            updateSelectedImage(image.previewUrl, { progress })
+          })
+          photoUrls.push(upload.objectKey)
+          updateSelectedImage(image.previewUrl, {
+            status: 'uploaded',
+            progress: 100,
+            objectKey: upload.objectKey,
+          })
+        } catch (uploadError) {
+          updateSelectedImage(image.previewUrl, { status: 'failed' })
+          const reason = uploadError instanceof Error
+            ? uploadError.message
+            : 'Unknown upload error.'
+          throw new Error(`Could not upload "${image.file.name}". ${reason}`, {
+            cause: uploadError,
+          })
+        }
+      }
+
       await apiRequest('/donations', {
         method: 'POST',
         body: JSON.stringify({
@@ -187,11 +358,17 @@ export default function DashboardPage() {
           preferredCentreId,
           pickupAddress: pickupAddress.trim(),
           ...(description.trim() ? { description: description.trim() } : {}),
+          photoUrls,
         }),
       })
 
       setMessage('Your donation has been submitted successfully.')
       setShowForm(false)
+      selectedImages.forEach((image) => {
+        URL.revokeObjectURL(image.previewUrl)
+        previewUrls.current.delete(image.previewUrl)
+      })
+      setSelectedImages([])
       setQuantity('1')
       setPickupAddress('')
       setDescription('')
@@ -246,6 +423,15 @@ export default function DashboardPage() {
         .donor-field label { font-size:13px; font-weight:600; }
         .donor-field input, .donor-field select, .donor-field textarea { width:100%; box-sizing:border-box; padding:11px 12px; border:1px solid var(--border, #ccc); border-radius:8px; background:var(--surface, #fff); color:inherit; font:inherit; }
         .donor-field textarea { min-height:85px; resize:vertical; }
+        .donor-image-list { display:grid; grid-template-columns:repeat(auto-fit,minmax(230px,1fr)); gap:12px; margin-top:12px; }
+        .donor-image-card { display:grid; grid-template-columns:76px minmax(0,1fr); align-items:center; gap:12px; padding:10px; border:1px solid var(--border); border-radius:10px; background:var(--surface-2); }
+        .donor-image-preview { width:76px; height:76px; object-fit:cover; border-radius:7px; }
+        .donor-image-details { min-width:0; display:grid; gap:5px; }
+        .donor-image-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+        .donor-upload-progress { width:100%; }
+        .donor-upload-progress progress { display:block; width:100%; height:8px; accent-color:var(--primary); }
+        .donor-image-remove { justify-self:start; padding:0; border:0; background:transparent; color:var(--danger); font:inherit; font-size:13px; cursor:pointer; }
+        .donor-image-remove:disabled { opacity:.55; cursor:not-allowed; }
         .donor-actions { display:flex; gap:10px; flex-wrap:wrap; margin-top:18px; }
         .donor-list { display:grid; gap:14px; }
         .donation-top { display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap; }
@@ -399,6 +585,63 @@ export default function DashboardPage() {
                 onChange={(e) => setDescription(e.target.value)}
                 placeholder="Add any useful details about your donation"
               />
+            </div>
+
+            <div className="donor-field full">
+              <label htmlFor="donationImages">Donation photos (optional)</label>
+              <input
+                id="donationImages"
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                multiple
+                onChange={handleImageSelection}
+                disabled={submitting || selectedImages.length >= MAX_IMAGE_COUNT}
+              />
+              <small className="donor-muted">
+                JPEG, PNG, or WebP. Up to 10 MB each, with a maximum of 10 images.
+              </small>
+              {selectedImages.length > 0 && (
+                <div className="donor-image-list">
+                  {selectedImages.map((image) => (
+                    <div className="donor-image-card" key={image.previewUrl}>
+                      <img
+                        className="donor-image-preview"
+                        src={image.previewUrl}
+                        alt={`Preview of ${image.file.name}`}
+                      />
+                      <div className="donor-image-details">
+                        <strong className="donor-image-name" title={image.file.name}>
+                          {image.file.name}
+                        </strong>
+                        <small className="donor-muted">{formatFileSize(image.file.size)}</small>
+                        {image.status !== 'ready' && (
+                          <div className="donor-upload-progress" aria-live="polite">
+                            <progress
+                              value={image.progress}
+                              max={100}
+                              aria-label={`Upload progress for ${image.file.name}`}
+                            />
+                            <small>
+                              {image.status === 'requesting' && 'Preparing secure upload…'}
+                              {image.status === 'uploading' && `Uploading… ${image.progress}%`}
+                              {image.status === 'uploaded' && 'Upload complete'}
+                              {image.status === 'failed' && 'Upload failed; retry submission'}
+                            </small>
+                          </div>
+                        )}
+                        <button
+                          className="donor-image-remove"
+                          type="button"
+                          onClick={() => removeSelectedImage(image.previewUrl)}
+                          disabled={submitting}
+                        >
+                          Remove image
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
 
             <div className="donor-field full donor-actions">
