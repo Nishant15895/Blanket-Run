@@ -1,5 +1,5 @@
 
-require("dotenv").config();
+require("dotenv").config({ quiet: true });
 
 const { DynamoDBClient } = require("@aws-sdk/client-dynamodb");
 const { DynamoDBDocumentClient } = require("@aws-sdk/lib-dynamodb");
@@ -24,3 +24,6 @@ module.exports = {
   s3Client,
   cognitoClient,
 };
+
+
+

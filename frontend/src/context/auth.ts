@@ -1,13 +1,14 @@
+
 import { createContext, useContext } from 'react'
 import type { User } from '../types'
 import type { SignUpInput } from '../services/authClient'
 
 export interface AuthState {
   user: User | null
-  /** True until we know whether this tab already has a session. */
   loading: boolean
   signIn: (email: string, password: string) => Promise<User>
-  signUp: (input: SignUpInput) => Promise<User>
+  signUp: (input: SignUpInput) => Promise<void>
+  confirmSignUp: (email: string, code: string) => Promise<void>
   signOut: () => Promise<void>
 }
 
@@ -19,7 +20,6 @@ export function useAuth(): AuthState {
   return context
 }
 
-/** For pages behind <RequireRole>, where a user is guaranteed. */
 export function useUser(): User {
   const { user } = useAuth()
   if (!user) throw new Error('useUser must be used on a signed-in page.')

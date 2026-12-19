@@ -1,148 +1,276 @@
-import { useState } from 'react'
-import { ArrowRight, ClipboardList, Hand, MapPin, Snowflake } from 'lucide-react'
-import { can } from '../auth/permissions'
-import { useUser } from '../context/auth'
-import { useToast } from '../context/toast'
-import { combineStatus, useLiveList } from '../hooks/useLiveList'
-import { useVolunteerNames } from '../hooks/useVolunteerNames'
-import { navigate } from '../router'
-import { dataClient } from '../services/dataClient'
-import { friendlyMessage, isAppError } from '../services/errors'
-import { itemLabel, type Bundle, type BundleStatus, type Need } from '../types'
-import StatusBadge from '../components/common/StatusBadge'
-import { EmptyState, ErrorState, LoadingState } from '../components/common/States'
 
-const FILTERS: { key: string; label: string; statuses: BundleStatus[] }[] = [
-  { key: 'available', label: 'Available', statuses: ['AVAILABLE'] },
-  { key: 'moving', label: 'On the move', statuses: ['CLAIMED', 'PICKED_UP'] },
-  { key: 'delivered', label: 'Delivered', statuses: ['DELIVERED'] },
-]
+import { useCallback, useEffect, useState } from 'react'
+import { ArrowRight, ClipboardList, Hand, MapPin, RefreshCw } from 'lucide-react'
+import { apiRequest } from '../services/api'
+import { useToast } from '../context/toast'
+
+type TaskStatus = 'OPEN' | 'CLAIMED' | 'IN_PROGRESS' | 'COMPLETED' | 'CANCELLED'
+type TaskType = 'DONATION_PICKUP' | 'DONATION_DELIVERY'
+
+interface VolunteerTask {
+  taskId: string
+  taskType: TaskType
+  relatedRecordId: string
+  centreId: string
+  status: TaskStatus
+  volunteerUserId?: string
+  quantity?: number
+  locations?: Record<string, unknown>
+  createdAt: string
+  updatedAt: string
+}
+
+interface TaskListResponse {
+  data?: {
+    items?: VolunteerTask[]
+    nextCursor?: string | null
+  }
+}
+
+const TABS = [
+  { key: 'available', label: 'Available tasks', endpoint: '/volunteer/tasks/available' },
+  { key: 'assigned', label: 'My tasks', endpoint: '/volunteer/tasks/assigned' },
+  { key: 'history', label: 'Completed', endpoint: '/volunteer/tasks/history' },
+] as const
+
+type TabKey = typeof TABS[number]['key']
+
+async function fetchTasks(tab: TabKey) {
+  const selected = TABS.find(item => item.key === tab)!
+  const result = await apiRequest<TaskListResponse>(selected.endpoint)
+  return result.data?.items ?? []
+}
+
+function locationText(locations?: Record<string, unknown>) {
+  if (!locations) return 'Location details unavailable'
+
+  return Object.entries(locations)
+    .map(([key, value]) => {
+      const formatted = typeof value === 'object' && value !== null
+        ? JSON.stringify(value)
+        : String(value)
+      return `${key}: ${formatted}`
+    })
+    .join(' · ')
+}
+
+function taskLabel(type: TaskType) {
+  return type === 'DONATION_PICKUP' ? 'Donation pickup' : 'Donation delivery'
+}
 
 export default function PickupBoardPage() {
-  const user = useUser()
   const toast = useToast()
-  // Freezing ignores live updates, so this tab keeps a stale view. Claim the same bundle in
-  // another tab, then claim it here: the version check rejects the second claim.
-  const [frozen, setFrozen] = useState(false)
-  const bundles = useLiveList('Bundle', { paused: frozen })
-  const needs = useLiveList('Need', { paused: frozen })
-  const points = useLiveList('CollectionPoint')
-  const shelters = useLiveList('Shelter')
-  const status = combineStatus(bundles, needs, points, shelters)
-  const [filter, setFilter] = useState(FILTERS[0].key)
-  const [claimingId, setClaimingId] = useState<string | null>(null)
-  const canClaim = can.claimBundles(user)
-  const names = useVolunteerNames(bundles.items.map((bundle) => bundle.claimedBy))
+  const [tab, setTab] = useState<TabKey>('available')
+  const [tasks, setTasks] = useState<VolunteerTask[]>([])
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [busyId, setBusyId] = useState<string | null>(null)
 
-  async function claim(bundle: Bundle) {
-    setClaimingId(bundle.id)
+  const loadTasks = useCallback(async () => {
     try {
-      // Send the version we SEE. If anyone claimed it since, the server rejects this claim.
-      await dataClient.mutations.claimBundle(bundle.id, bundle.version)
-      toast.show('success', `Claimed! ${bundle.qty} ${itemLabel(bundle.itemType, bundle.qty)} added to My Route.`)
-    } catch (error) {
-      toast.show('error', friendlyMessage(error))
-      if (isAppError(error, 'ALREADY_CLAIMED') || isAppError(error, 'NEED_FILLED')) {
-        // Our view was stale. Unfreeze, or reload, to show the truth.
-        if (frozen) setFrozen(false)
-        else { bundles.reload(); needs.reload() }
-      }
+      setTasks(await fetchTasks(tab))
+      setError('')
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Unable to load tasks'
+      setError(message)
+      setTasks([])
     } finally {
-      setClaimingId(null)
+      setLoading(false)
+    }
+  }, [tab])
+
+  function refreshTasks() {
+    setLoading(true)
+    setError('')
+    void loadTasks()
+  }
+
+  useEffect(() => {
+    let active = true
+    fetchTasks(tab).then(
+      (result) => {
+        if (active) {
+          setTasks(result)
+          setError('')
+        }
+      },
+      (err: unknown) => {
+        if (!active) return
+        const message = err instanceof Error ? err.message : 'Unable to load tasks'
+        setError(message)
+        setTasks([])
+      }
+    ).finally(() => {
+      if (active) setLoading(false)
+    })
+
+    return () => {
+      active = false
+    }
+  }, [tab])
+
+  async function claimTask(task: VolunteerTask) {
+    setBusyId(task.taskId)
+    try {
+      await apiRequest(`/volunteer/tasks/${encodeURIComponent(task.taskId)}/claim`, {
+        method: 'POST',
+      })
+      toast.show('success', 'Task claimed successfully.')
+      setLoading(true)
+      setError('')
+      setTab('assigned')
+    } catch (err) {
+      toast.show('error', err instanceof Error ? err.message : 'Unable to claim task')
+      setLoading(true)
+      setError('')
+      await loadTasks()
+    } finally {
+      setBusyId(null)
     }
   }
 
-  if (status.loading) return <LoadingState label="Loading the pickup board…" />
-  if (status.error) return <ErrorState message={status.error} onRetry={status.reload} />
-
-  const active = FILTERS.find((entry) => entry.key === filter) ?? FILTERS[0]
-  const visible = bundles.items
-    .filter((bundle) => active.statuses.includes(bundle.status))
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-
-  const needFor = (bundle: Bundle): Need | undefined =>
-    needs.items.find((need) => need.shelterId === bundle.targetShelterId && need.itemType === bundle.itemType)
+  async function updateTask(task: VolunteerTask, status: 'IN_PROGRESS' | 'COMPLETED') {
+    setBusyId(task.taskId)
+    try {
+      await apiRequest(`/volunteer/tasks/${encodeURIComponent(task.taskId)}/status`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status }),
+      })
+      toast.show('success', status === 'IN_PROGRESS' ? 'Task started.' : 'Task completed.')
+      setLoading(true)
+      setError('')
+      await loadTasks()
+    } catch (err) {
+      toast.show('error', err instanceof Error ? err.message : 'Unable to update task')
+      setLoading(true)
+      setError('')
+      await loadTasks()
+    } finally {
+      setBusyId(null)
+    }
+  }
 
   return (
     <>
       <header className="page-header">
         <div>
-          <p className="eyebrow">PICKUP BOARD</p>
-          <h1>Bundles ready for a volunteer</h1>
-          <p>This board updates live. When someone claims a bundle in another tab or on another phone, you see it here right away.</p>
+          <p className="eyebrow">VOLUNTEER WORKSPACE</p>
+          <h1>Pickup and delivery tasks</h1>
+          <p>Find available tasks, manage your assignments and track completed work.</p>
         </div>
-        <div className="live-controls">
-          <span className={frozen ? 'live-indicator paused' : 'live-indicator'}><i aria-hidden="true" />{frozen ? 'Live updates paused' : 'Live'}</span>
-          <label className="switch" title="Ignore live updates so this tab keeps a stale view. Used to demo the double-claim race.">
-            <input type="checkbox" checked={frozen} onChange={(event) => setFrozen(event.target.checked)} />
-            <span aria-hidden="true" />
-            <Snowflake size={16} /> Freeze board (race demo)
-          </label>
-        </div>
+        <button className="btn btn-secondary" type="button" onClick={refreshTasks} disabled={loading}>
+          <RefreshCw size={16} /> Refresh
+        </button>
       </header>
 
-      <div className="tabs" role="tablist" aria-label="Filter bundles">
-        {FILTERS.map((entry) => {
-          const count = bundles.items.filter((bundle) => entry.statuses.includes(bundle.status)).length
-          return (
-            <button key={entry.key} role="tab" aria-selected={filter === entry.key} className={filter === entry.key ? 'active' : ''} type="button" onClick={() => setFilter(entry.key)}>
-              {entry.label} <span>{count}</span>
-            </button>
-          )
-        })}
+      <div className="tabs" role="tablist" aria-label="Volunteer tasks">
+        {TABS.map(item => (
+          <button
+            key={item.key}
+            type="button"
+            role="tab"
+            aria-selected={tab === item.key}
+            className={tab === item.key ? 'active' : ''}
+            onClick={() => {
+              if (tab === item.key) return
+              setLoading(true)
+              setError('')
+              setTab(item.key)
+            }}
+          >
+            {item.label}
+          </button>
+        ))}
       </div>
 
-      {visible.length === 0
-        ? <EmptyState title={filter === 'available' ? 'Every bundle has a volunteer' : 'Nothing here yet'} icon={<ClipboardList size={24} />}>
-          {filter === 'available' ? 'New bundles appear here as soon as a coordinator adds them.' : 'Bundles show up here as they move.'}
-        </EmptyState>
-        : (
-          <div className="card-grid">
-            {visible.map((bundle) => {
-              const point = points.items.find((entry) => entry.id === bundle.pointId)
-              const shelter = shelters.items.find((entry) => entry.id === bundle.targetShelterId)
-              const need = needFor(bundle)
-              const open = need ? need.qtyNeeded - need.qtyPledged : 0
-              const mine = bundle.claimedBy === user.id
-              return (
-                <article key={bundle.id} className={`card bundle-card status-border-${bundle.status.toLowerCase()}`}>
-                  <header className="card-header">
-                    <div>
-                      <h2>{bundle.qty} {itemLabel(bundle.itemType, bundle.qty)}</h2>
-                      <p className="muted">Size {bundle.size} · #{bundle.id}</p>
-                    </div>
-                    <StatusBadge status={bundle.status} />
-                  </header>
+      {loading ? (
+        <p className="muted">Loading tasks...</p>
+      ) : error ? (
+        <section className="card">
+          <p>{error}</p>
+          <button className="btn btn-primary" type="button" onClick={refreshTasks}>
+            Try again
+          </button>
+        </section>
+      ) : tasks.length === 0 ? (
+        <section className="card">
+          <ClipboardList size={28} />
+          <h2>No tasks found</h2>
+          <p className="muted">
+            {tab === 'available'
+              ? 'There are currently no open volunteer tasks.'
+              : tab === 'assigned'
+                ? 'You do not have any assigned tasks.'
+                : 'Your completed tasks will appear here.'}
+          </p>
+        </section>
+      ) : (
+        <div className="card-grid">
+          {tasks.map(task => (
+            <article className="card bundle-card" key={task.taskId}>
+              <header className="card-header">
+                <div>
+                  <h2>{taskLabel(task.taskType)}</h2>
+                  <p className="muted">Task ID: {task.taskId}</p>
+                </div>
+                <span className={`status-badge status-${task.status.toLowerCase()}`}>
+                  {task.status.replace('_', ' ')}
+                </span>
+              </header>
 
-                  <ol className="route-line">
-                    <li><MapPin size={18} /><span><small>Pick up from</small><strong>{point?.name ?? 'Unknown point'}</strong><small>{point?.address}</small></span></li>
-                    <li><ArrowRight size={18} /><span><small>Deliver to</small><strong>{shelter?.name ?? 'Unknown shelter'}</strong><small>{shelter?.address}</small></span></li>
-                  </ol>
+              <p>
+                <strong>Quantity:</strong> {task.quantity ?? 'Not specified'}
+              </p>
+              <p>
+                <strong>Centre ID:</strong> {task.centreId}
+              </p>
+              <p>
+                <strong>Related record:</strong> {task.relatedRecordId}
+              </p>
 
-                  {bundle.status === 'AVAILABLE' && need && (
-                    <p className={open >= bundle.qty ? 'need-hint' : 'need-hint warn'}>
-                      {open >= bundle.qty
-                        ? `${shelter?.name ?? 'The shelter'} still needs ${open} ${itemLabel(bundle.itemType, open)}.`
-                        : `${shelter?.name ?? 'The shelter'} only needs ${Math.max(0, open)} more right now.`}
-                    </p>
-                  )}
+              <div className="route-line">
+                <MapPin size={18} />
+                <span>{locationText(task.locations)}</span>
+              </div>
 
-                  {bundle.status === 'AVAILABLE' && canClaim && (
-                    <button className="btn btn-primary btn-block btn-large" type="button" disabled={claimingId !== null} onClick={() => claim(bundle)}>
-                      <Hand size={20} /> {claimingId === bundle.id ? 'Claiming…' : 'Claim this bundle'}
-                    </button>
-                  )}
-                  {bundle.status !== 'AVAILABLE' && bundle.claimedBy && (
-                    <p className="claimed-by">
-                      {mine ? 'You claimed this.' : `Claimed by ${names[bundle.claimedBy] ?? 'another volunteer'}.`}
-                      {mine && bundle.status !== 'DELIVERED' && <button className="link-button" type="button" onClick={() => navigate('/route')}>Open My Route <ArrowRight size={14} /></button>}
-                    </p>
-                  )}
-                </article>
-              )
-            })}
-          </div>
-        )}
+              {tab === 'available' && task.status === 'OPEN' && (
+                <button
+                  className="btn btn-primary btn-block"
+                  type="button"
+                  disabled={busyId !== null}
+                  onClick={() => void claimTask(task)}
+                >
+                  <Hand size={18} />
+                  {busyId === task.taskId ? 'Claiming...' : 'Claim task'}
+                </button>
+              )}
+
+              {tab === 'assigned' && task.status === 'CLAIMED' && (
+                <button
+                  className="btn btn-primary btn-block"
+                  type="button"
+                  disabled={busyId !== null}
+                  onClick={() => void updateTask(task, 'IN_PROGRESS')}
+                >
+                  {busyId === task.taskId ? 'Updating...' : 'Start task'}
+                </button>
+              )}
+
+              {tab === 'assigned' && task.status === 'IN_PROGRESS' && (
+                <button
+                  className="btn btn-primary btn-block"
+                  type="button"
+                  disabled={busyId !== null}
+                  onClick={() => void updateTask(task, 'COMPLETED')}
+                >
+                  <ArrowRight size={18} />
+                  {busyId === task.taskId ? 'Updating...' : 'Complete task'}
+                </button>
+              )}
+            </article>
+          ))}
+        </div>
+      )}
     </>
   )
 }

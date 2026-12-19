@@ -1,120 +1,299 @@
-import { useState, type FormEvent } from 'react'
-import { HeartHandshake, MapPin } from 'lucide-react'
-import { can } from '../auth/permissions'
+import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import { ClipboardList, MapPin } from 'lucide-react'
 import { useUser } from '../context/auth'
-import { useToast } from '../context/toast'
-import { combineStatus, useLiveList } from '../hooks/useLiveList'
-import { dataClient } from '../services/dataClient'
-import { friendlyMessage, isAppError } from '../services/errors'
-import { itemLabel, type Need, type Shelter } from '../types'
+import {
+  createShelterRequest,
+  listAdminShelterRequests,
+  listCentreRequests,
+  listMyShelterRequests,
+  updateAdminShelterRequestStatus,
+  type ShelterRequest,
+} from '../services/authClient'
+import { friendlyMessage } from '../services/errors'
 import { EmptyState, ErrorState, LoadingState } from '../components/common/States'
+
+const categories = [
+  { value: 'BLANKET', label: 'Blankets' },
+  { value: 'JACKET', label: 'Jackets' },
+  { value: 'SWEATER', label: 'Sweaters' },
+  { value: 'OTHER_WINTER_ESSENTIALS', label: 'Other winter essentials' },
+]
+
+function addressText(address: ShelterRequest['deliveryAddress']) {
+  if (typeof address === 'string') return address
+  return [
+    address.line1,
+    address.city,
+    address.region,
+    address.postalCode,
+    address.country,
+  ].join(', ')
+}
+
+function statusLabel(status: ShelterRequest['status']) {
+  return status.replaceAll('_', ' ').toLowerCase().replace(/\b\w/g, (letter) =>
+    letter.toUpperCase()
+  )
+}
+
+function uniqueRequests(requestList: ShelterRequest[]) {
+  return Array.from(
+    new Map(requestList.map((request) => [request.requestId, request])).values()
+  )
+}
 
 export default function ShelterNeedsPage() {
   const user = useUser()
-  const shelters = useLiveList('Shelter')
-  const needs = useLiveList('Need')
-  const status = combineStatus(shelters, needs)
+  const isAdmin = user.role === 'ADMIN'
+  const isAssignedCentre = user.role === 'CENTRE' && Boolean(user.centreId)
+  const canSubmitRequest =
+    user.role === 'CENTRE' && !user.centreId && Boolean(user.organisationName?.trim())
+  const [requests, setRequests] = useState<ShelterRequest[]>([])
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [message, setMessage] = useState('')
+  const [submitting, setSubmitting] = useState(false)
+  const [busyRequestId, setBusyRequestId] = useState<string | null>(null)
+  const [refreshKey, setRefreshKey] = useState(0)
+  const [itemCategory, setItemCategory] = useState(categories[0].value)
+  const [requestedQty, setRequestedQty] = useState('1')
+  const [deliveryAddress, setDeliveryAddress] = useState('')
 
-  if (status.loading) return <LoadingState label="Loading shelter needs…" />
-  if (status.error) return <ErrorState message={status.error} onRetry={status.reload} />
+  const fetchRequests = useCallback(() => {
+    if (isAdmin) return listAdminShelterRequests()
+    if (isAssignedCentre) return listCentreRequests()
+    return listMyShelterRequests()
+  }, [isAdmin, isAssignedCentre])
 
-  // Staff see their own shelter first.
-  const ordered = [...shelters.items].sort((a, b) => Number(b.id === user.shelterId) - Number(a.id === user.shelterId))
+  useEffect(() => {
+    let active = true
+    fetchRequests().then(
+      (result) => {
+        if (!active) return
+        setRequests(uniqueRequests(result))
+        setError('')
+        setLoading(false)
+      },
+      (loadError: unknown) => {
+        if (!active) return
+        setError(friendlyMessage(loadError))
+        setLoading(false)
+      }
+    )
+
+    return () => {
+      active = false
+    }
+  }, [fetchRequests, refreshKey])
+
+  function refreshRequests() {
+    setLoading(true)
+    setError('')
+    setRefreshKey((current) => current + 1)
+  }
+
+  async function submitRequest(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setError('')
+    setMessage('')
+    setSubmitting(true)
+
+    try {
+      const request = await createShelterRequest({
+        itemCategory,
+        requestedQty: Number(requestedQty),
+        deliveryAddress: deliveryAddress.trim(),
+      })
+      setRequests((current) => uniqueRequests([request, ...current]))
+      setMessage('Shelter request submitted.')
+      setRequestedQty('1')
+      setDeliveryAddress('')
+    } catch (submitError) {
+      setError(friendlyMessage(submitError))
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  async function updateStatus(
+    requestId: string,
+    status: 'UNDER_REVIEW' | 'REJECTED'
+  ) {
+    setError('')
+    setMessage('')
+    setBusyRequestId(requestId)
+
+    try {
+      await updateAdminShelterRequestStatus(requestId, status)
+      setRequests((current) =>
+        current.filter((request) => request.requestId !== requestId)
+      )
+      setMessage(
+        status === 'UNDER_REVIEW'
+          ? 'Request moved to under review.'
+          : 'Request rejected.'
+      )
+    } catch (updateError) {
+      setError(friendlyMessage(updateError))
+    } finally {
+      setBusyRequestId(null)
+    }
+  }
+
+  if (loading) return <LoadingState label="Loading shelter requests…" />
+  if (error && requests.length === 0) {
+    return <ErrorState message={error} onRetry={refreshRequests} />
+  }
+
+  const heading = isAdmin
+    ? 'Submitted shelter requests'
+    : isAssignedCentre
+      ? 'Centre intake requests'
+      : 'Your shelter requests'
 
   return (
     <>
       <header className="page-header">
         <div>
-          <p className="eyebrow">SHELTER NEEDS</p>
-          <h1>Where warmth is needed</h1>
-          <p><strong>Pledged</strong> means volunteers have claimed it and it’s on the way. <strong>Open</strong> is what still needs a volunteer.</p>
+          <p className="eyebrow">{isAdmin ? 'ADMIN REQUEST REVIEW' : 'SHELTER REQUESTS'}</p>
+          <h1>{heading}</h1>
+          <p>
+            {isAdmin
+              ? 'Review submitted requests and move them into review or reject them.'
+              : isAssignedCentre
+                ? 'Submitted requests available to your assigned collection centre.'
+                : 'Submit and track requests for your organization.'}
+          </p>
         </div>
+        <button className="btn btn-secondary" type="button" onClick={refreshRequests}>
+          Refresh
+        </button>
       </header>
 
-      {ordered.length === 0
-        ? <EmptyState title="No shelters yet" icon={<HeartHandshake size={24} />}>Shelters will appear here once they’re added.</EmptyState>
-        : (
-          <div className="card-grid">
-            {ordered.map((shelter) => (
-              <ShelterCard key={shelter.id} shelter={shelter} needs={needs.items.filter((need) => need.shelterId === shelter.id)}
-                editable={can.editNeedsOf(user, shelter.id)} onConflict={needs.reload} />
-            ))}
-          </div>
-        )}
+      {error && <div className="banner banner-warning" role="alert">{error}</div>}
+      {message && <div className="banner" role="status">{message}</div>}
+
+      {canSubmitRequest && (
+        <section className="card">
+          <h2>Submit a shelter request</h2>
+          <p className="muted">
+            Each request covers one item category and quantity. Submit another
+            request for a different category.
+          </p>
+          <form className="form" onSubmit={submitRequest}>
+            <label>
+              Item category
+              <select
+                value={itemCategory}
+                onChange={(event) => setItemCategory(event.target.value)}
+                required
+              >
+                {categories.map((category) => (
+                  <option key={category.value} value={category.value}>
+                    {category.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              Quantity requested
+              <input
+                type="number"
+                min="1"
+                step="1"
+                value={requestedQty}
+                onChange={(event) => setRequestedQty(event.target.value)}
+                required
+              />
+            </label>
+            <label>
+              Delivery address
+              <textarea
+                value={deliveryAddress}
+                onChange={(event) => setDeliveryAddress(event.target.value)}
+                required
+              />
+            </label>
+            <div className="button-row">
+              <button className="btn btn-primary" type="submit" disabled={submitting}>
+                {submitting ? 'Submitting…' : 'Submit request'}
+              </button>
+            </div>
+          </form>
+        </section>
+      )}
+
+      {user.role === 'CENTRE' && !user.centreId && !canSubmitRequest && (
+        <div className="banner banner-warning" role="status">
+          This account needs an organization name before it can submit shelter requests.
+        </div>
+      )}
+
+      {requests.length === 0 ? (
+        <EmptyState title="No submitted requests" icon={<ClipboardList size={24} />}>
+          {isAdmin
+            ? 'There are no requests waiting for review.'
+            : isAssignedCentre
+              ? 'There are no submitted requests in your centre intake queue.'
+              : 'Requests submitted by your organization will appear here.'}
+        </EmptyState>
+      ) : (
+        <div className="card-grid">
+          {requests.map((request) => (
+            <article className="card" key={request.requestId}>
+              <header className="card-header">
+                <div>
+                  <h2>{request.itemCategory.replaceAll('_', ' ')}</h2>
+                  <p className="muted">
+                    {isAdmin || isAssignedCentre ? request.shelterName : 'Your organization'}
+                    {' · '}Request {request.requestId}
+                  </p>
+                </div>
+                <span className="pill">{statusLabel(request.status)}</span>
+              </header>
+
+              <dl className="need-numbers">
+                <div><dt>Requested</dt><dd>{request.requestedQty}</dd></div>
+                <div><dt>Approved</dt><dd>{request.approvedQty}</dd></div>
+                <div><dt>Delivered</dt><dd>{request.deliveredQty}</dd></div>
+              </dl>
+
+              <p className="muted">
+                <MapPin size={16} /> {addressText(request.deliveryAddress)}
+              </p>
+              <p className="muted">
+                Submitted {new Date(request.createdAt).toLocaleDateString()}
+              </p>
+
+              {isAdmin && request.status === 'SUBMITTED' && (
+                <>
+                  <p className="muted">
+                    Approval and fulfilment require the separate inventory-backed workflow.
+                  </p>
+                  <div className="button-row">
+                    <button
+                      className="btn btn-primary"
+                      type="button"
+                      disabled={busyRequestId !== null}
+                      onClick={() => void updateStatus(request.requestId, 'UNDER_REVIEW')}
+                    >
+                      {busyRequestId === request.requestId ? 'Updating…' : 'Start review'}
+                    </button>
+                    <button
+                      className="btn btn-secondary"
+                      type="button"
+                      disabled={busyRequestId !== null}
+                      onClick={() => void updateStatus(request.requestId, 'REJECTED')}
+                    >
+                      Reject request
+                    </button>
+                  </div>
+                </>
+              )}
+            </article>
+          ))}
+        </div>
+      )}
     </>
-  )
-}
-
-function ShelterCard({ shelter, needs, editable, onConflict }: { shelter: Shelter; needs: Need[]; editable: boolean; onConflict: () => void }) {
-  return (
-    <article className={editable ? 'card shelter-card mine' : 'card shelter-card'}>
-      <header className="card-header">
-        <div>
-          <h2>{shelter.name}</h2>
-          <p className="muted"><MapPin size={16} /> {shelter.address}</p>
-        </div>
-        {editable && <span className="pill">Your shelter</span>}
-      </header>
-      {needs.length === 0 && <p className="muted">No needs listed right now.</p>}
-      {needs.map((need) => <NeedRow key={need.id} need={need} editable={editable} onConflict={onConflict} />)}
-    </article>
-  )
-}
-
-function NeedRow({ need, editable, onConflict }: { need: Need; editable: boolean; onConflict: () => void }) {
-  const toast = useToast()
-  const [draft, setDraft] = useState<string | null>(null) // null = not editing
-  const [busy, setBusy] = useState(false)
-  const open = Math.max(0, need.qtyNeeded - need.qtyPledged)
-  const pledgedPct = need.qtyNeeded ? Math.min(100, (need.qtyPledged / need.qtyNeeded) * 100) : 100
-  const draftQty = draft === null ? need.qtyNeeded : Number(draft)
-
-  async function save(event: FormEvent) {
-    event.preventDefault()
-    setBusy(true)
-    try {
-      // `version` = the version on screen. If someone changed it meanwhile, this fails with CONFLICT.
-      await dataClient.models.Need.update({ id: need.id, version: need.version, qtyNeeded: draftQty })
-      toast.show('success', `${itemLabel(need.itemType)} need updated.`)
-      setDraft(null)
-    } catch (error) {
-      toast.show('error', friendlyMessage(error))
-      if (isAppError(error, 'CONFLICT')) { onConflict(); setDraft(null) }
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  return (
-    <section className="need-row">
-      <div className="need-head">
-        <h3>{itemLabel(need.itemType)}</h3>
-        {open === 0 ? <span className="pill pill-success">Covered</span> : <span className="pill pill-warning">{open} open</span>}
-      </div>
-      <div className="progress" role="img" aria-label={`${need.qtyPledged} of ${need.qtyNeeded} pledged`}><span style={{ width: `${pledgedPct}%` }} /></div>
-      <dl className="need-numbers">
-        <div><dt>Needed</dt><dd>{need.qtyNeeded}</dd></div>
-        <div><dt>Pledged</dt><dd>{need.qtyPledged}</dd></div>
-        <div><dt>Still open</dt><dd>{open}</dd></div>
-      </dl>
-
-      {editable && draft === null && (
-        <button className="btn btn-secondary btn-block" type="button" onClick={() => setDraft(String(need.qtyNeeded))}>Change how many we need</button>
-      )}
-      {editable && draft !== null && (
-        <form className="need-edit" onSubmit={save}>
-          <label>How many {itemLabel(need.itemType)} do you need in total?
-            <input type="number" min={0} max={10000} required inputMode="numeric" value={draft} onChange={(event) => setDraft(event.target.value)} autoFocus />
-          </label>
-          {draftQty < need.qtyPledged && (
-            <p className="banner banner-warning small">{need.qtyPledged} are already on the way. Volunteers whose bundle no longer fits will be rerouted to another shelter when they arrive.</p>
-          )}
-          <div className="button-row">
-            <button className="btn btn-primary" type="submit" disabled={busy}>{busy ? 'Saving…' : 'Save'}</button>
-            <button className="btn btn-ghost" type="button" disabled={busy} onClick={() => setDraft(null)}>Cancel</button>
-          </div>
-        </form>
-      )}
-    </section>
   )
 }

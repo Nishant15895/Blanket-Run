@@ -1,85 +1,238 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Check, Mail, UserCheck, X } from 'lucide-react'
+import {
+  Boxes,
+  Check,
+  ClipboardList,
+  HeartHandshake,
+  Mail,
+  Truck,
+  UserCheck,
+  Users,
+  Warehouse,
+  X,
+} from 'lucide-react'
+
 import { useToast } from '../context/toast'
-import { listSheltersForSignup, listUsers, reviewUser } from '../services/authClient'
+import {
+  getAdminDashboard,
+  listCentres,
+  listRegistrations,
+  listUsers,
+  reviewUser,
+  type AdminDashboardData,
+} from '../services/authClient'
 import { friendlyMessage } from '../services/errors'
 import { ROLE_LABELS, type AccountStatus, type Role, type User } from '../types'
 import { EmptyState, ErrorState, LoadingState } from '../components/common/States'
+import MetricCard from '../components/dashboard/MetricCard'
 
-const ASSIGNABLE: Role[] = ['VOLUNTEER', 'SHELTER_STAFF', 'COORDINATOR']
-const TABS: { key: AccountStatus; label: string }[] = [
+const ASSIGNABLE: Role[] = ['DONOR', 'VOLUNTEER', 'CENTRE']
+
+type RegistrationTab = Extract<AccountStatus, 'PENDING' | 'ACTIVE' | 'REJECTED'>
+
+const TABS: { key: RegistrationTab; label: string }[] = [
   { key: 'PENDING', label: 'Waiting' },
-  { key: 'APPROVED', label: 'Approved' },
+  { key: 'ACTIVE', label: 'Approved' },
   { key: 'REJECTED', label: 'Rejected' },
 ]
 
-/** Admin only: verify new accounts and give them the role they asked for (or another one). */
 export default function AdminPage() {
   const [users, setUsers] = useState<User[] | null>(null)
-  const [shelters, setShelters] = useState<{ id: string; name: string }[]>([])
+  const [registrations, setRegistrations] = useState<User[]>([])
+  const [centres, setCentres] = useState<{ id: string; name: string }[]>([])
+  const [dashboard, setDashboard] = useState<AdminDashboardData | null>(null)
   const [error, setError] = useState('')
-  const [tab, setTab] = useState<AccountStatus>('PENDING')
+  const [tab, setTab] = useState<RegistrationTab>('PENDING')
 
   const load = useCallback(() => {
-    Promise.all([listUsers(), listSheltersForSignup()])
-      .then(([userList, shelterList]) => { setUsers(userList); setShelters(shelterList); setError('') })
-      .catch((err: unknown) => setError(friendlyMessage(err)))
+    Promise.all([
+      listUsers(),
+      listRegistrations('PENDING'),
+      listCentres(),
+      getAdminDashboard(),
+    ])
+      .then(([userList, registrationList, centreList, dashboardData]) => {
+        setUsers(userList)
+        setRegistrations(registrationList)
+        setCentres(centreList)
+        setDashboard(dashboardData)
+        setError('')
+      })
+      .catch((err: unknown) => {
+        setError(friendlyMessage(err))
+      })
   }, [])
 
-  useEffect(load, [load])
+  useEffect(() => {
+    load()
+  }, [load])
 
   if (error) return <ErrorState message={error} onRetry={load} />
-  if (!users) return <LoadingState label="Loading accounts…" />
+  if (!users || !dashboard) return <LoadingState label="Loading admin dashboard..." />
 
-  const others = users.filter((user) => user.role !== 'ADMIN')
-  const shown = others.filter((user) => user.status === tab)
+  const otherUsers = users.filter((user) => user.role !== 'ADMIN')
+  const shown = tab === 'PENDING'
+    ? registrations
+    : otherUsers.filter((user) => user.status === tab)
+  const counts = {
+    PENDING: registrations.length,
+    ACTIVE: otherUsers.filter((user) => user.status === 'ACTIVE').length,
+    REJECTED: otherUsers.filter((user) => user.status === 'REJECTED').length,
+  }
 
   return (
     <>
       <header className="page-header">
         <div>
-          <p className="eyebrow">ACCOUNTS</p>
-          <h1>Verify new members</h1>
-          <p>New sign-ups can’t use the app until you approve them. Check who they are, confirm or change the role they asked for, then approve.</p>
+          <p className="eyebrow">ADMIN DASHBOARD</p>
+          <h1>Dashboard overview</h1>
+          <p>Live statistics from the Blanket Run platform.</p>
+        </div>
+      </header>
+
+      <section className="metrics-grid">
+        <MetricCard
+          label="Total users"
+          value={dashboard.users.total ?? 0}
+          note="All registered users"
+          icon={Users}
+        />
+        <MetricCard
+          label="Total donations"
+          value={dashboard.donations.total ?? 0}
+          note="All donation records"
+          icon={HeartHandshake}
+          tone="violet"
+        />
+        <MetricCard
+          label="Total tasks"
+          value={dashboard.tasks.total ?? 0}
+          note="Pickup and delivery tasks"
+          icon={Truck}
+          tone="green"
+        />
+        <MetricCard
+          label="Shelter requests"
+          value={dashboard.shelterRequests.total ?? 0}
+          note="All requests"
+          icon={ClipboardList}
+          tone="orange"
+        />
+        <MetricCard
+          label="Active centres"
+          value={dashboard.activeCentresOnFirstPage}
+          note="Active centres on first page"
+          icon={Warehouse}
+        />
+        <MetricCard
+          label="Inventory items"
+          value={dashboard.inventoryItemsOnFirstPage}
+          note="Inventory records on first page"
+          icon={Boxes}
+          tone="violet"
+        />
+      </section>
+
+      {dashboard.truncated && (
+        <p className="muted small">
+          Some statistics may be incomplete because the backend result was truncated.
+        </p>
+      )}
+
+      <header className="page-header">
+        <div>
+          <p className="eyebrow">ACCOUNT MANAGEMENT</p>
+          <h2>Verify new members</h2>
+          <p>Review registrations and approve or reject new accounts.</p>
         </div>
       </header>
 
       <div className="tabs" role="tablist" aria-label="Filter accounts">
         {TABS.map((entry) => (
-          <button key={entry.key} role="tab" aria-selected={tab === entry.key} className={tab === entry.key ? 'active' : ''} type="button" onClick={() => setTab(entry.key)}>
-            {entry.label} <span>{others.filter((user) => user.status === entry.key).length}</span>
+          <button
+            key={entry.key}
+            type="button"
+            role="tab"
+            aria-selected={tab === entry.key}
+            className={tab === entry.key ? 'active' : ''}
+            onClick={() => setTab(entry.key)}
+          >
+            {entry.label} <span>{counts[entry.key]}</span>
           </button>
         ))}
       </div>
 
-      {shown.length === 0
-        ? <EmptyState title={tab === 'PENDING' ? 'All caught up' : 'Nobody here'} icon={<UserCheck size={24} />}>{tab === 'PENDING' ? 'No accounts are waiting for approval.' : 'No accounts in this list yet.'}</EmptyState>
-        : (
-          <div className="card-grid">
-            {shown.map((user) => <UserCard key={user.id} user={user} shelters={shelters} onDone={load} />)}
-          </div>
-        )}
+      {shown.length === 0 ? (
+        <EmptyState
+          title={tab === 'PENDING' ? 'All caught up' : 'Nobody here'}
+          icon={<UserCheck size={24} />}
+        >
+          {tab === 'PENDING'
+            ? 'No accounts are waiting for approval.'
+            : 'No accounts in this list yet.'}
+        </EmptyState>
+      ) : (
+        <div className="card-grid">
+          {shown.map((user) => (
+            <UserCard
+              key={user.id}
+              user={user}
+              centres={centres}
+              onDone={load}
+            />
+          ))}
+        </div>
+      )}
     </>
   )
 }
 
-function UserCard({ user, shelters, onDone }: { user: User; shelters: { id: string; name: string }[]; onDone: () => void }) {
+function UserCard({
+  user,
+  centres,
+  onDone,
+}: {
+  user: User
+  centres: { id: string; name: string }[]
+  onDone: () => void
+}) {
   const toast = useToast()
   const [role, setRole] = useState<Role>(user.role)
-  const [shelterId, setShelterId] = useState(user.shelterId ?? '')
+  const [centreId, setCentreId] = useState(user.centreId ?? '')
   const [busy, setBusy] = useState(false)
-  const shelterName = (id: string | null) => shelters.find((shelter) => shelter.id === id)?.name ?? 'Unknown shelter'
 
-  async function decide(status: 'APPROVED' | 'REJECTED') {
+  const centreName =
+    centres.find((centre) => centre.id === user.centreId)?.name ??
+    'Unknown centre'
+
+  async function decide(status: 'ACTIVE' | 'REJECTED') {
+    if (user.status !== 'PENDING') return
+
+    if (status === 'ACTIVE' && role === 'CENTRE' && !centreId) {
+      toast.show('error', 'Please select a centre before approving.')
+      return
+    }
+
     setBusy(true)
     try {
-      await reviewUser(user.id, status, role, role === 'SHELTER_STAFF' ? shelterId || null : null)
-      toast.show('success', status === 'APPROVED' ? `${user.name} approved as ${ROLE_LABELS[role]}.` : `${user.name}’s request was rejected.`)
+      await reviewUser(
+        user.id,
+        status,
+        role,
+        role === 'CENTRE' ? centreId : null
+      )
+      toast.show(
+        'success',
+        status === 'ACTIVE'
+          ? `${user.name} approved as ${ROLE_LABELS[role]}.`
+          : `${user.name}'s registration rejected.`
+      )
       onDone()
-    } catch (error) {
-      toast.show('error', friendlyMessage(error))
+    } catch (err) {
+      toast.show('error', friendlyMessage(err))
+    } finally {
+      setBusy(false)
     }
-    setBusy(false)
   }
 
   return (
@@ -87,42 +240,97 @@ function UserCard({ user, shelters, onDone }: { user: User; shelters: { id: stri
       <header className="card-header">
         <div>
           <h2>{user.name}</h2>
-          <p className="muted"><Mail size={16} /> {user.email}</p>
+          <p className="muted">
+            <Mail size={16} /> {user.email}
+          </p>
         </div>
-        <span className={user.status === 'APPROVED' ? 'pill pill-success' : user.status === 'PENDING' ? 'pill pill-warning' : 'pill'}>
-          {user.status === 'PENDING' ? 'Waiting' : user.status === 'APPROVED' ? 'Approved' : 'Rejected'}
+        <span
+          className={
+            user.status === 'ACTIVE'
+              ? 'pill pill-success'
+              : user.status === 'PENDING'
+                ? 'pill pill-warning'
+                : 'pill'
+          }
+        >
+          {user.status === 'PENDING'
+            ? 'Waiting'
+            : user.status === 'ACTIVE'
+              ? 'Approved'
+              : 'Rejected'}
         </span>
       </header>
 
       <p className="muted">
-        {user.status === 'PENDING' ? 'Asked to join as' : 'Role'}: <strong>{ROLE_LABELS[user.role]}</strong>
-        {user.role === 'SHELTER_STAFF' && <> at {shelterName(user.shelterId)}</>}
+        Requested role: <strong>{ROLE_LABELS[user.role]}</strong>
+        {user.role === 'CENTRE' && user.centreId && <> · {centreName}</>}
       </p>
 
-      <div className="form">
-        <label>Assign role
-          <select value={role} disabled={busy} onChange={(event) => setRole(event.target.value as Role)}>
-            {ASSIGNABLE.map((option) => <option key={option} value={option}>{ROLE_LABELS[option]}{option === user.role ? ' (requested)' : ''}</option>)}
-          </select>
-        </label>
-        {role === 'SHELTER_STAFF' && (
-          <label>Shelter
-            <select value={shelterId} disabled={busy} onChange={(event) => setShelterId(event.target.value)}>
-              <option value="" disabled>Choose a shelter</option>
-              {shelters.map((shelter) => <option key={shelter.id} value={shelter.id}>{shelter.name}</option>)}
-            </select>
-          </label>
-        )}
-      </div>
+      {user.status === 'PENDING' ? (
+        <>
+          <div className="form">
+            <label>
+              Assign role
+              <select
+                value={role}
+                disabled={busy}
+                onChange={(event) => setRole(event.target.value as Role)}
+              >
+                {ASSIGNABLE.map((option) => (
+                  <option key={option} value={option}>
+                    {ROLE_LABELS[option]}
+                  </option>
+                ))}
+              </select>
+            </label>
 
-      <div className="button-row">
-        {user.status !== 'APPROVED' || role !== user.role || (role === 'SHELTER_STAFF' && shelterId !== user.shelterId)
-          ? <button className="btn btn-primary" type="button" disabled={busy} onClick={() => void decide('APPROVED')}><Check size={18} /> {user.status === 'APPROVED' ? 'Save role' : 'Approve'}</button>
-          : null}
-        {user.status !== 'REJECTED' && (
-          <button className="btn btn-secondary" type="button" disabled={busy} onClick={() => void decide('REJECTED')}><X size={18} /> {user.status === 'APPROVED' ? 'Revoke' : 'Reject'}</button>
-        )}
-      </div>
+            {role === 'CENTRE' && (
+              <label>
+                Assign centre
+                <select
+                  value={centreId}
+                  disabled={busy}
+                  onChange={(event) => setCentreId(event.target.value)}
+                >
+                  <option value="">Choose a centre</option>
+                  {centres.map((centre) => (
+                    <option key={centre.id} value={centre.id}>
+                      {centre.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+          </div>
+
+          <div className="button-row">
+            <button
+              className="btn btn-primary"
+              type="button"
+              disabled={busy}
+              onClick={() => void decide('ACTIVE')}
+            >
+              <Check size={18} />
+              Approve
+            </button>
+            <button
+              className="btn btn-secondary"
+              type="button"
+              disabled={busy}
+              onClick={() => void decide('REJECTED')}
+            >
+              <X size={18} />
+              Reject
+            </button>
+          </div>
+        </>
+      ) : (
+        <p className="muted">
+          {user.status === 'ACTIVE'
+            ? 'This account has been approved.'
+            : 'This registration has been rejected.'}
+        </p>
+      )}
     </article>
   )
 }

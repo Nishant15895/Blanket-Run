@@ -1,137 +1,434 @@
-// Mock auth with the same shape as `aws-amplify/auth` (signIn, signUp, signOut, getCurrentUser).
-// When Cognito is connected, this file is rewritten to call Amplify Auth, and the role comes
-// from the user's Cognito group instead of the signup form.
-//
-// The session lives in sessionStorage, which is per tab. That lets two tabs be signed in as
-// two different volunteers, which is exactly what the race-condition demo needs.
-import type { AccountStatus, Role, User } from '../types'
-import { AppError } from './errors'
-import { networkDelay, newId, readDb, transact } from './mock/db'
-import type { StoredUser } from '../data/seed'
 
-// Accounts + demo credentials (password demo1234) are seeded in data/seed.ts.
-// Approval flow: signUp → status PENDING (no session) → admin calls reviewUser → APPROVED → signIn works.
-const SESSION_KEY = 'blanket-run-session'
+import type { AccountStatus, Role, User } from '../types'
+import { apiRequest } from './api'
 
 export interface SignUpInput {
   name: string
   email: string
   password: string
-  role: Role
-  shelterId: string | null
+  phone: string
+  address: string
+  role: Exclude<Role, 'ADMIN'>
+  organisationName?: string
 }
 
-async function hashPassword(email: string, password: string): Promise<string> {
-  const bytes = new TextEncoder().encode(`${email}:${password}`)
-  const digest = await crypto.subtle.digest('SHA-256', bytes)
-  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('')
+interface ApiUser {
+  id?: string
+  userId?: string
+  email: string
+  name?: string
+  fullName?: string
+  role?: Role
+  requestedRole?: Role
+  approvedRole?: Role
+  status?: AccountStatus
+  accountStatus?: AccountStatus
+  centreId?: string | null
+  organisationName?: string
+  createdAt?: string
+  phone?: string
+  address?: User['address']
+  roleCreatedAt?: string
 }
 
-/** Never let the password hash leave the "server". */
-function toUser(stored: StoredUser): User {
-  return { id: stored.id, email: stored.email, name: stored.name, role: stored.role, status: stored.status, shelterId: stored.shelterId }
+interface ApiResponse<T> {
+  data?: T
+  user?: ApiUser
+  message?: string
 }
 
-function saveSession(userId: string | null) {
-  try {
-    if (userId) window.sessionStorage.setItem(SESSION_KEY, userId)
-    else window.sessionStorage.removeItem(SESSION_KEY)
-  } catch (error) {
-    console.warn('Could not save the session. You may need to sign in again after a reload.', error)
+const ROLES: Role[] = ['ADMIN', 'DONOR', 'VOLUNTEER', 'CENTRE']
+const ACCOUNT_STATUSES: AccountStatus[] = [
+  'PENDING',
+  'ACTIVE',
+  'REJECTED',
+  'SUSPENDED',
+]
+
+function isRole(value: string | undefined): value is Role {
+  return value !== undefined && ROLES.includes(value as Role)
+}
+
+function normalizeUser(user: ApiUser): User {
+  const indexedRole = user.roleCreatedAt?.split('#')[0]
+  const role =
+    user.approvedRole ??
+    user.role ??
+    user.requestedRole ??
+    (isRole(indexedRole) ? indexedRole : undefined)
+  const status = user.accountStatus ?? user.status
+  const id = user.id ?? user.userId
+
+  if (!id || !user.email || !role || !isRole(role)) {
+    throw new Error('The user record is missing its ID, email, or supported role.')
+  }
+  if (!status || !ACCOUNT_STATUSES.includes(status)) {
+    throw new Error('The user record is missing a supported account status.')
+  }
+
+  return {
+    id,
+    email: user.email,
+    name: user.name ?? user.fullName ?? '',
+    role,
+    status,
+    centreId: user.centreId ?? null,
+    organisationName: user.organisationName,
+    createdAt: user.createdAt ?? user.roleCreatedAt?.split('#')[1],
+    phone: user.phone,
+    address: user.address,
   }
 }
 
-export async function signIn(email: string, password: string): Promise<User> {
-  await networkDelay()
-  const normalized = email.trim().toLowerCase()
-  const stored = (await readDb()).users.find((user) => user.email === normalized)
-  if (!stored || stored.passwordHash !== (await hashPassword(normalized, password))) {
-    throw new AppError('AUTH', 'That email and password don’t match an account.')
-  }
-  if (stored.status === 'PENDING') throw new AppError('AUTH', 'Your account is waiting for an admin to approve it. Please check back soon.')
-  if (stored.status === 'REJECTED') throw new AppError('AUTH', 'Your account request wasn’t approved. Contact the coordinator team if this is a mistake.')
-  saveSession(stored.id)
-  return toUser(stored)
+async function listAllPages<T>(endpoint: string): Promise<T[]> {
+  const items: T[] = []
+  const seenCursors = new Set<string>()
+  let cursor: string | undefined
+
+  do {
+    const separator = endpoint.includes('?') ? '&' : '?'
+    const pageEndpoint = cursor
+      ? `${endpoint}${separator}cursor=${encodeURIComponent(cursor)}`
+      : endpoint
+    const result = await apiRequest<ApiResponse<{
+      items: T[]
+      nextCursor?: string | null
+    }>>(pageEndpoint)
+    const page = result.data
+
+    if (!page || !Array.isArray(page.items)) {
+      throw new Error(result.message || 'The API did not return a valid list.')
+    }
+
+    items.push(...page.items)
+    cursor = page.nextCursor ?? undefined
+    if (cursor && seenCursors.has(cursor)) {
+      throw new Error('The API returned a repeated pagination cursor.')
+    }
+    if (cursor) seenCursors.add(cursor)
+  } while (cursor)
+
+  return items
 }
 
-export async function signUp(input: SignUpInput): Promise<User> {
-  await networkDelay()
-  const email = input.email.trim().toLowerCase()
-  const name = input.name.trim()
-  if (!name) throw new AppError('VALIDATION', 'Please enter your name.')
-  if (input.password.length < 8) throw new AppError('VALIDATION', 'Use at least 8 characters for your password.')
-  if (input.role === 'ADMIN') throw new AppError('VALIDATION', 'Admin accounts can’t be requested.')
-  if (input.role === 'SHELTER_STAFF' && !input.shelterId) throw new AppError('VALIDATION', 'Choose the shelter you work at.')
+export async function signIn(
+  email: string,
+  password: string
+): Promise<User> {
+  const result = await apiRequest<ApiResponse<{ user: ApiUser }>>(
+    '/auth/login',
+    {
+      method: 'POST',
+      body: JSON.stringify({ email, password }),
+    }
+  )
 
-  const passwordHash = await hashPassword(email, input.password)
-  const stored = await transact((db) => {
-    if (db.users.some((user) => user.email === email)) {
-      throw new AppError('VALIDATION', 'An account with this email already exists. Try signing in.')
-    }
-    const user: StoredUser = {
-      id: newId('u'),
-      email,
-      name,
-      role: input.role,
-      status: 'PENDING',
-      shelterId: input.role === 'SHELTER_STAFF' ? input.shelterId : null,
-      passwordHash,
-    }
-    db.users.push(user)
-    return user
+  const user = result.user ?? result.data?.user
+
+  if (!user) {
+    throw new Error(
+      result.message || 'Login succeeded but user information was not returned.'
+    )
+  }
+
+  return normalizeUser(user)
+}
+
+// Register user and trigger Cognito email verification.
+export async function signUp(input: SignUpInput): Promise<void> {
+  const result = await apiRequest<
+    ApiResponse<{
+      email?: string
+      emailConfirmationRequired?: boolean
+      passwordSetupRequired?: boolean
+    }>
+  >('/auth/register', {
+    method: 'POST',
+    body: JSON.stringify({
+      email: input.email,
+      password: input.password,
+      fullName: input.name,
+      phone: input.phone,
+      address: input.address,
+      requestedRole: input.role,
+      organisationName: input.organisationName,
+    }),
   })
-  // No session: the account can't be used until an admin approves it (Cognito: AdminConfirmSignUp).
-  return toUser(stored)
+
+  if (!result.data?.emailConfirmationRequired) {
+    throw new Error(
+      result.message || 'Registration did not initiate email verification.'
+    )
+  }
+}
+
+// Confirm OTP and create the pending registration.
+export async function confirmSignUp(
+  email: string,
+  code: string
+): Promise<void> {
+  const result = await apiRequest<ApiResponse<Record<string, never>>>(
+    '/auth/confirm-registration',
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        email,
+        code,
+      }),
+    }
+  )
+
+  if (!result.data) {
+    throw new Error(
+      result.message || 'Email verification could not be completed.'
+    )
+  }
 }
 
 export async function signOut(): Promise<void> {
-  saveSession(null)
-}
-
-export async function getCurrentUser(): Promise<User | null> {
-  let userId: string | null = null
-  try {
-    userId = window.sessionStorage.getItem(SESSION_KEY)
-  } catch {
-    return null
-  }
-  if (!userId) return null
-  const stored = (await readDb()).users.find((user) => user.id === userId)
-  return stored?.status === 'APPROVED' ? toUser(stored) : null
-}
-
-// ---- Admin: verify new accounts (Amplify: admin-only custom mutations → Lambda calling Cognito
-// AdminConfirmSignUp / AdminAddUserToGroup) ----
-
-async function requireAdmin(): Promise<void> {
-  const me = await getCurrentUser()
-  if (me?.role !== 'ADMIN') throw new AppError('FORBIDDEN', 'Only admins can manage accounts.')
-}
-
-export async function listUsers(): Promise<User[]> {
-  await networkDelay()
-  await requireAdmin()
-  return (await readDb()).users.map(toUser)
-}
-
-/** Approve (with the requested role, or a different one the admin picks) or reject an account. */
-export async function reviewUser(userId: string, status: Exclude<AccountStatus, 'PENDING'>, role?: Role, shelterId?: string | null): Promise<User> {
-  await networkDelay()
-  await requireAdmin()
-  return transact((db) => {
-    const user = db.users.find((entry) => entry.id === userId)
-    if (!user) throw new AppError('NOT_FOUND', 'That account no longer exists.')
-    if (user.role === 'ADMIN') throw new AppError('FORBIDDEN', 'Admin accounts can’t be changed here.')
-    const nextRole = role ?? user.role
-    if (nextRole === 'ADMIN') throw new AppError('FORBIDDEN', 'Admin can’t be assigned here.')
-    const nextShelter = nextRole === 'SHELTER_STAFF' ? (shelterId ?? user.shelterId) : null
-    if (status === 'APPROVED' && nextRole === 'SHELTER_STAFF' && !nextShelter) throw new AppError('VALIDATION', 'Choose a shelter for shelter staff.')
-    Object.assign(user, { status, role: nextRole, shelterId: nextShelter })
-    return toUser(user)
+  await apiRequest('/auth/logout', {
+    method: 'POST',
   })
 }
 
-/** Public list of shelters for the signup form (no auth needed, like a public API key read). */
-export async function listSheltersForSignup(): Promise<{ id: string; name: string }[]> {
-  return (await readDb()).Shelter.map(({ id, name }) => ({ id, name }))
+export async function getCurrentUser(): Promise<User | null> {
+  try {
+    const result = await apiRequest<ApiResponse<{ user: ApiUser }>>(
+      '/auth/me'
+    )
+
+    const user = result.user ?? result.data?.user
+
+    return user ? normalizeUser(user) : null
+  } catch {
+    return null
+  }
+}
+
+// The unfiltered admin users route paginates across every account status.
+export async function listUsers(): Promise<User[]> {
+  return (await listAllPages<ApiUser>('/admin/users')).map(normalizeUser)
+}
+
+export async function getAdminUserDetails(userId: string): Promise<User> {
+  const result = await apiRequest<ApiResponse<ApiUser>>(
+    `/admin/users/${encodeURIComponent(userId)}`
+  )
+
+  if (!result.data) {
+    throw new Error(result.message || 'Account details were not returned.')
+  }
+
+  return normalizeUser(result.data)
+}
+
+async function updateVolunteerAccount(
+  userId: string,
+  action: 'suspend' | 'reactivate'
+): Promise<User> {
+  const result = await apiRequest<ApiResponse<ApiUser>>(
+    `/admin/users/${encodeURIComponent(userId)}/${action}`,
+    { method: 'PATCH' }
+  )
+
+  if (!result.data) {
+    throw new Error(result.message || 'The volunteer account was not updated.')
+  }
+
+  return normalizeUser(result.data)
+}
+
+export function suspendVolunteer(userId: string): Promise<User> {
+  return updateVolunteerAccount(userId, 'suspend')
+}
+
+export function reactivateVolunteer(userId: string): Promise<User> {
+  return updateVolunteerAccount(userId, 'reactivate')
+}
+
+export interface AdminDonation {
+  donationId: string
+  donorUserId: string
+  itemCategory: string
+  quantity: number
+  status: string
+  createdAt: string
+}
+
+export function listAdminDonations(): Promise<AdminDonation[]> {
+  return listAllPages<AdminDonation>('/admin/donations')
+}
+
+// Fetch registration requests specifically for the Waiting tab.
+export async function listRegistrations(
+  status: AccountStatus = 'PENDING'
+): Promise<User[]> {
+  return (
+    await listAllPages<ApiUser>(
+      `/admin/registrations?status=${encodeURIComponent(status)}`
+    )
+  ).map(normalizeUser)
+}
+
+// Approve or reject a registration.
+export async function reviewUser(
+  userId: string,
+  status: Exclude<AccountStatus, 'PENDING' | 'SUSPENDED'>,
+  role?: Role,
+  centreId?: string | null
+): Promise<User> {
+  const body =
+    status === 'REJECTED'
+      ? {}
+      : {
+          approvedRole: role,
+          ...(role === 'CENTRE' && centreId
+            ? { centreId }
+            : {}),
+        }
+
+  const result = await apiRequest<ApiResponse<ApiUser>>(
+    status === 'REJECTED'
+      ? `/admin/users/${userId}/reject`
+      : `/admin/users/${userId}/approve`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }
+  )
+
+  if (!result.data) {
+    throw new Error(
+      'Account updated, but user information was not returned.'
+    )
+  }
+
+  return normalizeUser(result.data)
+}
+
+export interface AdminCentre {
+  id: string
+  name: string
+  status?: 'ACTIVE' | 'INACTIVE'
+  address?: User['address']
+  createdAt?: string
+}
+
+export async function listCentres(): Promise<AdminCentre[]> {
+  const centres = await listAllPages<{
+    centreId: string
+    name: string
+    status?: 'ACTIVE' | 'INACTIVE'
+    address?: User['address']
+    createdAt?: string
+  }>('/admin/centres')
+
+  return centres.map((centre) => ({
+    id: centre.centreId,
+    name: centre.name,
+    status: centre.status,
+    address: centre.address,
+    createdAt: centre.createdAt,
+  }))
+}
+
+export interface AdminDashboardData {
+  users: Record<string, number>
+  donations: Record<string, number>
+  tasks: Record<string, number>
+  shelterRequests: Record<string, number>
+  activeCentresOnFirstPage: number
+  inventoryItemsOnFirstPage: number
+  truncated: boolean
+}
+
+export async function getAdminDashboard(): Promise<AdminDashboardData> {
+  const result = await apiRequest<{ data: AdminDashboardData }>(
+    '/admin/dashboard'
+  )
+
+  return result.data
+}
+
+export type ShelterRequestStatus =
+  | 'SUBMITTED'
+  | 'UNDER_REVIEW'
+  | 'PARTIALLY_APPROVED'
+  | 'APPROVED'
+  | 'ALLOCATED'
+  | 'OUT_FOR_DELIVERY'
+  | 'FULFILLED'
+  | 'REJECTED'
+  | 'CANCELLED'
+
+export interface ShelterRequest {
+  requestId: string
+  shelterUserId: string
+  shelterName: string
+  itemCategory: string
+  requestedQty: number
+  approvedQty: number
+  deliveredQty: number
+  deliveryAddress: string | {
+    line1: string
+    city: string
+    region: string
+    postalCode: string
+    country: string
+  }
+  status: ShelterRequestStatus
+  createdAt: string
+  updatedAt: string
+}
+
+async function listShelterRequests(endpoint: string): Promise<ShelterRequest[]> {
+  return listAllPages<ShelterRequest>(endpoint)
+}
+
+export function listCentreRequests(): Promise<ShelterRequest[]> {
+  return listShelterRequests('/centre/requests?status=SUBMITTED')
+}
+
+export function listMyShelterRequests(): Promise<ShelterRequest[]> {
+  return listShelterRequests('/requests')
+}
+
+export function listAdminShelterRequests(): Promise<ShelterRequest[]> {
+  return listShelterRequests('/admin/requests?status=SUBMITTED')
+}
+
+export async function createShelterRequest(input: {
+  itemCategory: string
+  requestedQty: number
+  deliveryAddress: string
+}): Promise<ShelterRequest> {
+  const result = await apiRequest<ApiResponse<ShelterRequest>>('/requests', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  })
+
+  if (!result.data) {
+    throw new Error(result.message || 'The request was not returned.')
+  }
+
+  return result.data
+}
+
+export async function updateAdminShelterRequestStatus(
+  requestId: string,
+  status: 'UNDER_REVIEW' | 'REJECTED'
+): Promise<ShelterRequest> {
+  const result = await apiRequest<ApiResponse<ShelterRequest>>(
+    `/admin/requests/${encodeURIComponent(requestId)}/status`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ status }),
+    }
+  )
+
+  if (!result.data) {
+    throw new Error(result.message || 'The request status was not returned.')
+  }
+
+  return result.data
 }

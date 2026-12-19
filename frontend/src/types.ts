@@ -1,9 +1,9 @@
-// Domain models. These mirror the schema we'll define later in amplify/data/resource.ts.
+﻿// Domain models. These mirror the schema we'll define later in amplify/data/resource.ts.
 // `createdAt` / `updatedAt` are added automatically by Amplify, so the mock adds them too.
 
-export type Role = 'ADMIN' | 'COORDINATOR' | 'VOLUNTEER' | 'SHELTER_STAFF'
-/** New accounts start PENDING until an admin approves them (and confirms their role). */
-export type AccountStatus = 'PENDING' | 'APPROVED' | 'REJECTED'
+export type Role = 'ADMIN' | 'DONOR' | 'VOLUNTEER' | 'CENTRE'
+
+export type AccountStatus = 'PENDING' | 'ACTIVE' | 'REJECTED' | 'SUSPENDED'
 export type ItemType = 'blanket' | 'jacket'
 export type BundleStatus = 'AVAILABLE' | 'CLAIMED' | 'PICKED_UP' | 'DELIVERED'
 export type ClaimStatus = 'CLAIMED' | 'PICKED_UP' | 'DELIVERED' | 'RELEASED'
@@ -79,8 +79,17 @@ export interface User {
   name: string
   role: Role
   status: AccountStatus
-  /** Only for SHELTER_STAFF: the shelter whose needs they may edit. */
-  shelterId: string | null
+  centreId: string | null
+  organisationName?: string
+  createdAt?: string
+  phone?: string
+  address?: string | {
+    line1?: string
+    city?: string
+    region?: string
+    postalCode?: string
+    country?: string
+  }
 }
 
 export interface Models {
@@ -94,11 +103,12 @@ export type ModelName = keyof Models
 
 export const ROLE_LABELS: Record<Role, string> = {
   ADMIN: 'Admin',
-  COORDINATOR: 'Coordinator',
+  DONOR: 'Donor',
   VOLUNTEER: 'Volunteer',
-  SHELTER_STAFF: 'Shelter staff',
+  CENTRE: 'Distribution Centre',
 }
 
 export function itemLabel(itemType: ItemType, qty = 2): string {
   return qty === 1 ? itemType : `${itemType}s`
 }
+

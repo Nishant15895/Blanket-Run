@@ -95,9 +95,11 @@ Collection-centre workflows require an ACTIVE `CENTRE` user with `centreId` assi
 
 ## Frontend integration boundary
 
-The current frontend `services/api.js` calls only `POST /auth/login` and `POST /auth/logout`, sets `credentials: 'include'`, and expects `session.user.role` and `session.user.status`. The backend preserves that shape. Set `VITE_API_BASE_URL` to the deployed API base URL; configure `CORS_ALLOWED_ORIGINS` to the exact frontend origin.
+The frontend API client sends `credentials: 'include'` and consumes the standard `data` response envelope. The API base URL is defined in `frontend/src/services/api.ts`; deployment and API configuration are not changed by frontend integrations.
 
-The current registration page, password-reset button, and dashboard data/actions are local preview flows and do not call this API. Their eventual integrations should call the routes above and consume `data`; the registration page must add an email-confirmation step, omit non-empty `details` (not represented in the approved user schema), and use password recovery after approval when no password was supplied. Donation integration should map its `category` and `address` fields, select `centreId` from `GET /centres`, request an upload URL and `PUT` the file before sending its `objectKey` in `photoUrls`. No frontend files were changed. For shelter requests, the current multi-item preview should submit one request per item because the approved `ShelterRequests` schema stores one category/quantity pair per item.
+The admin dashboard reads statistics from `GET /admin/dashboard`. Admin account-management pages use the cursor-paginated `GET /admin/users` response and filter by the returned role; donor history uses `GET /admin/donations`, and collection-centre location records use `GET /admin/centres`. Admin Centre Needs uses `GET /admin/requests?status=SUBMITTED`. Centre request pages use `GET /centre/requests?status=SUBMITTED` for assigned centres and `/requests` for an unassigned centre organization; request submissions use `POST /requests`.
+
+These frontend integrations do not establish that a deployed API is reachable or that production data matches the contract. No production API calls, AWS changes, or deployments are performed as part of this documentation.
 
 ## Required configuration and operational constraints
 

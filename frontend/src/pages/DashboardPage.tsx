@@ -1,251 +1,471 @@
-import { useState, type FormEvent } from 'react'
-import { Boxes, HeartHandshake, MapPin, Pencil, Plus, Shirt, Truck, Warehouse } from 'lucide-react'
-import { can } from '../auth/permissions'
-import { useUser } from '../context/auth'
-import { useToast } from '../context/toast'
-import { combineStatus, useLiveList } from '../hooks/useLiveList'
-import { dataClient } from '../services/dataClient'
-import { friendlyMessage, isAppError } from '../services/errors'
-import { ITEM_TYPES, SIZES, itemLabel, type Bundle, type CollectionPoint, type ItemType, type Shelter } from '../types'
-import MetricCard from '../components/dashboard/MetricCard'
-import Modal from '../components/common/Modal'
-import StatusBadge from '../components/common/StatusBadge'
-import { EmptyState, ErrorState, LoadingState } from '../components/common/States'
 
-const sum = (bundles: Bundle[]) => bundles.reduce((total, bundle) => total + bundle.qty, 0)
+import { useEffect, useMemo, useState, type FormEvent } from 'react'
+import { apiRequest } from '../services/api'
 
-type Editing =
-  | { kind: 'point'; point?: CollectionPoint }
-  | { kind: 'bundle'; bundle?: Bundle; pointId: string }
-  | null
+type DonationStatus =
+  | 'PENDING'
+  | 'APPROVED'
+  | 'PICKUP_ASSIGNED'
+  | 'PICKED_UP'
+  | 'RECEIVED'
+  | 'REJECTED'
+  | 'CANCELLED'
+
+type Donation = {
+  donationId: string
+  itemCategory: string
+  quantity: number
+  condition: string
+  description?: string
+  pickupAddress: string | {
+    line1?: string
+    city?: string
+    region?: string
+    postalCode?: string
+    country?: string
+  }
+  preferredCentreId: string
+  status: DonationStatus
+  createdAt: string
+}
+
+type Centre = {
+  centreId: string
+  name: string
+}
+
+type PageResponse<T> = {
+  data?: {
+    items?: T[]
+    nextCursor?: string | null
+  }
+  message?: string
+}
+
+const categories = [
+  { value: 'BLANKET', label: 'Blankets' },
+  { value: 'JACKET', label: 'Jackets' },
+  { value: 'SWEATER', label: 'Sweaters' },
+  { value: 'OTHER_WINTER_ESSENTIALS', label: 'Other winter essentials' },
+]
+
+const conditions = ['NEW', 'GOOD', 'FAIR', 'POOR']
+
+const statusLabels: Record<DonationStatus, string> = {
+  PENDING: 'Pending review',
+  APPROVED: 'Approved',
+  PICKUP_ASSIGNED: 'Pickup assigned',
+  PICKED_UP: 'Picked up',
+  RECEIVED: 'Received',
+  REJECTED: 'Rejected',
+  CANCELLED: 'Cancelled',
+}
+
+function addressText(address: Donation['pickupAddress']) {
+  if (typeof address === 'string') return address
+
+  return [
+    address?.line1,
+    address?.city,
+    address?.region,
+    address?.postalCode,
+    address?.country,
+  ].filter(Boolean).join(', ')
+}
+
+function formatDate(value: string) {
+  return new Date(value).toLocaleDateString()
+}
 
 export default function DashboardPage() {
-  const user = useUser()
-  const points = useLiveList('CollectionPoint')
-  const bundles = useLiveList('Bundle')
-  const shelters = useLiveList('Shelter')
-  const needs = useLiveList('Need')
-  const status = combineStatus(points, bundles, shelters, needs)
-  const [editing, setEditing] = useState<Editing>(null)
-  const isCoordinator = can.manageInventory(user)
+  const [donations, setDonations] = useState<Donation[]>([])
+  const [centres, setCentres] = useState<Centre[]>([])
+  const [loading, setLoading] = useState(true)
+  const [submitting, setSubmitting] = useState(false)
+  const [error, setError] = useState('')
+  const [message, setMessage] = useState('')
+  const [showForm, setShowForm] = useState(false)
 
-  if (status.loading) return <LoadingState label="Loading collection points…" />
-  if (status.error) return <ErrorState message={status.error} onRetry={status.reload} />
+  const [itemCategory, setItemCategory] = useState('BLANKET')
+  const [quantity, setQuantity] = useState('1')
+  const [condition, setCondition] = useState('GOOD')
+  const [preferredCentreId, setPreferredCentreId] = useState('')
+  const [pickupAddress, setPickupAddress] = useState('')
+  const [description, setDescription] = useState('')
 
-  const available = bundles.items.filter((bundle) => bundle.status === 'AVAILABLE')
-  const inTransit = bundles.items.filter((bundle) => bundle.status === 'CLAIMED' || bundle.status === 'PICKED_UP')
-  const openNeed = needs.items.reduce((total, need) => total + Math.max(0, need.qtyNeeded - need.qtyPledged), 0)
+  async function fetchDashboard() {
+    const [donationResult, centreResult] = await Promise.all([
+      apiRequest<PageResponse<Donation>>('/donations'),
+      apiRequest<PageResponse<Centre>>('/centres'),
+    ])
+
+    return {
+      donations: donationResult.data?.items ?? [],
+      centres: centreResult.data?.items ?? [],
+    }
+  }
+
+  async function loadDashboard() {
+    try {
+      const result = await fetchDashboard()
+      setDonations(result.donations)
+      setCentres(result.centres)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load dashboard.')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    let active = true
+    fetchDashboard().then(
+      (result) => {
+        if (!active) return
+        setDonations(result.donations)
+        setCentres(result.centres)
+      },
+      (err: unknown) => {
+        if (active) {
+          setError(err instanceof Error ? err.message : 'Unable to load dashboard.')
+        }
+      }
+    ).finally(() => {
+      if (active) setLoading(false)
+    })
+
+    return () => {
+      active = false
+    }
+  }, [])
+
+  function refreshDashboard() {
+    setLoading(true)
+    setError('')
+    void loadDashboard()
+  }
+
+  const stats = useMemo(() => ({
+    total: donations.length,
+    pending: donations.filter((d) => d.status === 'PENDING').length,
+    approved: donations.filter((d) =>
+      ['APPROVED', 'PICKUP_ASSIGNED'].includes(d.status)
+    ).length,
+    completed: donations.filter((d) => d.status === 'RECEIVED').length,
+  }), [donations])
+
+  async function submitDonation(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setError('')
+    setMessage('')
+
+    if (!preferredCentreId) {
+      setError('Please select an active collection centre.')
+      return
+    }
+
+    setSubmitting(true)
+
+    try {
+      await apiRequest('/donations', {
+        method: 'POST',
+        body: JSON.stringify({
+          itemCategory,
+          quantity: Number(quantity),
+          condition,
+          preferredCentreId,
+          pickupAddress: pickupAddress.trim(),
+          ...(description.trim() ? { description: description.trim() } : {}),
+        }),
+      })
+
+      setMessage('Your donation has been submitted successfully.')
+      setShowForm(false)
+      setQuantity('1')
+      setPickupAddress('')
+      setDescription('')
+      setLoading(true)
+      await loadDashboard()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Donation submission failed.')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  async function cancelDonation(donationId: string) {
+    if (!window.confirm('Are you sure you want to cancel this donation?')) return
+
+    setError('')
+    setMessage('')
+
+    try {
+      await apiRequest(`/donations/${donationId}/cancel`, {
+        method: 'PATCH',
+      })
+
+      setMessage('Donation cancelled successfully.')
+      setLoading(true)
+      await loadDashboard()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to cancel donation.')
+    }
+  }
+
+  const centreNames = useMemo(
+    () => Object.fromEntries(centres.map((centre) => [centre.centreId, centre.name])),
+    [centres]
+  )
 
   return (
-    <>
-      <header className="page-header">
+    <main className="donor-dashboard">
+      <style>{`
+        .donor-dashboard { width: 100%; }
+        .donor-header { display:flex; justify-content:space-between; align-items:center; gap:16px; flex-wrap:wrap; margin-bottom:24px; }
+        .donor-header h1 { margin:4px 0 8px; }
+        .donor-eyebrow { font-size:12px; font-weight:700; letter-spacing:1.5px; opacity:.65; }
+        .donor-stats { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:16px; margin-bottom:28px; }
+        .donor-stat, .donor-panel, .donation-card { border:1px solid var(--border, #ddd); border-radius:14px; padding:18px; background:var(--surface, #fff); }
+        .donor-stat span { display:block; font-size:13px; opacity:.7; }
+        .donor-stat strong { display:block; font-size:28px; margin-top:8px; }
+        .donor-panel { margin-bottom:24px; }
+        .donor-form { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; margin-top:18px; }
+        .donor-field { display:flex; flex-direction:column; gap:7px; }
+        .donor-field.full { grid-column:1/-1; }
+        .donor-field label { font-size:13px; font-weight:600; }
+        .donor-field input, .donor-field select, .donor-field textarea { width:100%; box-sizing:border-box; padding:11px 12px; border:1px solid var(--border, #ccc); border-radius:8px; background:var(--surface, #fff); color:inherit; font:inherit; }
+        .donor-field textarea { min-height:85px; resize:vertical; }
+        .donor-actions { display:flex; gap:10px; flex-wrap:wrap; margin-top:18px; }
+        .donor-list { display:grid; gap:14px; }
+        .donation-top { display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+        .donation-meta { display:flex; gap:16px; flex-wrap:wrap; font-size:13px; opacity:.75; margin-top:12px; }
+        .donor-status { display:inline-block; padding:5px 10px; border-radius:20px; font-size:12px; font-weight:700; background:var(--surface-secondary, #eee); }
+        .donor-message { padding:12px 14px; border-radius:8px; margin:12px 0; background:var(--surface-secondary, #eee); }
+        .donor-error { color:#b42318; }
+        .donor-muted { opacity:.7; }
+        @media(max-width:760px) { .donor-stats { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+        @media(max-width:520px) { .donor-form { grid-template-columns:1fr; } .donor-field.full { grid-column:auto; } }
+      `}</style>
+
+      <header className="donor-header">
         <div>
-          <p className="eyebrow">DASHBOARD</p>
-          <h1>What’s ready to move</h1>
-          <p>Stock at each collection point, counted from bundles that are still available.</p>
+          <p className="donor-eyebrow">DONOR DASHBOARD</p>
+          <h1>Your Donations</h1>
+          <p className="donor-muted">Make a difference by donating winter essentials.</p>
         </div>
-        {isCoordinator && <button className="btn btn-primary" type="button" onClick={() => setEditing({ kind: 'point' })}><Plus size={20} /> Add collection point</button>}
+
+        <button
+          className="btn btn-primary"
+          type="button"
+          onClick={() => {
+            setShowForm((value) => !value)
+            setMessage('')
+            setError('')
+          }}
+        >
+          {showForm ? 'Close form' : '+ Donate items'}
+        </button>
       </header>
 
-      <div className="metrics-grid">
-        <MetricCard label="Blankets available" value={sum(available.filter((bundle) => bundle.itemType === 'blanket'))} note="Across all points" icon={Boxes} />
-        <MetricCard label="Jackets available" value={sum(available.filter((bundle) => bundle.itemType === 'jacket'))} note="Across all points" icon={Shirt} tone="violet" />
-        <MetricCard label="Still needed" value={openNeed} note="Open need at shelters" icon={HeartHandshake} tone="orange" />
-        <MetricCard label="On the way" value={sum(inTransit)} note={`${inTransit.length} claimed bundles`} icon={Truck} tone="green" />
-      </div>
+      {error && <div className="donor-message donor-error">{error}</div>}
+      {message && <div className="donor-message">{message}</div>}
 
-      {points.items.length === 0
-        ? <EmptyState title="No collection points yet" icon={<Warehouse size={24} />}>{isCoordinator ? 'Add the first collection point to start tracking stock.' : 'A coordinator hasn’t added any collection points yet.'}</EmptyState>
-        : (
-          <div className="card-grid">
-            {points.items.map((point) => (
-              <PointCard
-                key={point.id}
-                point={point}
-                bundles={bundles.items.filter((bundle) => bundle.pointId === point.id)}
-                shelters={shelters.items}
-                canManage={isCoordinator}
-                onEditPoint={() => setEditing({ kind: 'point', point })}
-                onAddBundle={() => setEditing({ kind: 'bundle', pointId: point.id })}
-                onEditBundle={(bundle) => setEditing({ kind: 'bundle', bundle, pointId: point.id })}
+      <section className="donor-stats">
+        <div className="donor-stat">
+          <span>Total donations</span>
+          <strong>{stats.total}</strong>
+        </div>
+        <div className="donor-stat">
+          <span>Pending review</span>
+          <strong>{stats.pending}</strong>
+        </div>
+        <div className="donor-stat">
+          <span>Approved / pickup</span>
+          <strong>{stats.approved}</strong>
+        </div>
+        <div className="donor-stat">
+          <span>Received</span>
+          <strong>{stats.completed}</strong>
+        </div>
+      </section>
+
+      {showForm && (
+        <section className="donor-panel">
+          <h2>Submit a donation</h2>
+          <p className="donor-muted">Enter the item and pickup details below.</p>
+
+          <form className="donor-form" onSubmit={submitDonation}>
+            <div className="donor-field">
+              <label htmlFor="itemCategory">Item category</label>
+              <select
+                id="itemCategory"
+                value={itemCategory}
+                onChange={(e) => setItemCategory(e.target.value)}
+                required
+              >
+                {categories.map((category) => (
+                  <option key={category.value} value={category.value}>
+                    {category.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="donor-field">
+              <label htmlFor="quantity">Quantity</label>
+              <input
+                id="quantity"
+                type="number"
+                min="1"
+                step="1"
+                value={quantity}
+                onChange={(e) => setQuantity(e.target.value)}
+                required
               />
+            </div>
+
+            <div className="donor-field">
+              <label htmlFor="condition">Item condition</label>
+              <select
+                id="condition"
+                value={condition}
+                onChange={(e) => setCondition(e.target.value)}
+                required
+              >
+                {conditions.map((value) => (
+                  <option key={value} value={value}>{value}</option>
+                ))}
+              </select>
+            </div>
+
+            <div className="donor-field">
+              <label htmlFor="preferredCentre">Collection centre</label>
+              <select
+                id="preferredCentre"
+                value={preferredCentreId}
+                onChange={(e) => setPreferredCentreId(e.target.value)}
+                required
+              >
+                <option value="">Choose a centre</option>
+                {centres.map((centre) => (
+                  <option key={centre.centreId} value={centre.centreId}>
+                    {centre.name}
+                  </option>
+                ))}
+              </select>
+              {centres.length === 0 && (
+                <small className="donor-muted">No active centres are currently available.</small>
+              )}
+            </div>
+
+            <div className="donor-field full">
+              <label htmlFor="pickupAddress">Pickup address</label>
+              <textarea
+                id="pickupAddress"
+                value={pickupAddress}
+                onChange={(e) => setPickupAddress(e.target.value)}
+                placeholder="Enter your complete pickup address"
+                required
+              />
+            </div>
+
+            <div className="donor-field full">
+              <label htmlFor="description">Description (optional)</label>
+              <textarea
+                id="description"
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+                placeholder="Add any useful details about your donation"
+              />
+            </div>
+
+            <div className="donor-field full donor-actions">
+              <button
+                className="btn btn-primary"
+                type="submit"
+                disabled={submitting || centres.length === 0}
+              >
+                {submitting ? 'Submitting...' : 'Submit donation'}
+              </button>
+              <button
+                className="btn btn-secondary"
+                type="button"
+                onClick={() => setShowForm(false)}
+                disabled={submitting}
+              >
+                Cancel
+              </button>
+            </div>
+          </form>
+        </section>
+      )}
+
+      <section>
+        <div className="donor-header">
+          <div>
+            <h2>Donation history</h2>
+            <p className="donor-muted">Track the progress of your submitted donations.</p>
+          </div>
+
+          <button className="btn btn-secondary" type="button" onClick={refreshDashboard}>
+            Refresh
+          </button>
+        </div>
+
+        {loading ? (
+          <div className="donor-panel">Loading your donations...</div>
+        ) : donations.length === 0 ? (
+          <div className="donor-panel">
+            <h3>No donations yet</h3>
+            <p className="donor-muted">Your submitted donations will appear here.</p>
+          </div>
+        ) : (
+          <div className="donor-list">
+            {donations.map((donation) => (
+              <article className="donation-card" key={donation.donationId}>
+                <div className="donation-top">
+                  <div>
+                    <h3>{donation.itemCategory.replaceAll('_', ' ')}</h3>
+                    <p className="donor-muted">
+                      Donation ID: {donation.donationId}
+                    </p>
+                  </div>
+                  <span className="donor-status">
+                    {statusLabels[donation.status] ?? donation.status}
+                  </span>
+                </div>
+
+                <div className="donation-meta">
+                  <span>Quantity: {donation.quantity}</span>
+                  <span>Condition: {donation.condition}</span>
+                  <span>Centre: {centreNames[donation.preferredCentreId] ?? donation.preferredCentreId}</span>
+                  <span>Date: {formatDate(donation.createdAt)}</span>
+                </div>
+
+                {donation.description && (
+                  <p>{donation.description}</p>
+                )}
+
+                <p className="donor-muted">
+                  Pickup address: {addressText(donation.pickupAddress)}
+                </p>
+
+                {['PENDING', 'APPROVED'].includes(donation.status) && (
+                  <div className="donor-actions">
+                    <button
+                      className="btn btn-secondary"
+                      type="button"
+                      onClick={() => void cancelDonation(donation.donationId)}
+                    >
+                      Cancel donation
+                    </button>
+                  </div>
+                )}
+              </article>
             ))}
           </div>
         )}
-
-      {editing?.kind === 'point' && <PointForm point={editing.point} onClose={() => setEditing(null)} />}
-      {editing?.kind === 'bundle' && (
-        <BundleForm bundle={editing.bundle} pointId={editing.pointId} points={points.items} shelters={shelters.items}
-          onClose={() => setEditing(null)} onConflict={bundles.reload} />
-      )}
-    </>
-  )
-}
-
-interface PointCardProps {
-  point: CollectionPoint
-  bundles: Bundle[]
-  shelters: Shelter[]
-  canManage: boolean
-  onEditPoint: () => void
-  onAddBundle: () => void
-  onEditBundle: (bundle: Bundle) => void
-}
-
-function PointCard({ point, bundles, shelters, canManage, onEditPoint, onAddBundle, onEditBundle }: PointCardProps) {
-  const available = bundles.filter((bundle) => bundle.status === 'AVAILABLE')
-  const awaitingPickup = bundles.filter((bundle) => bundle.status === 'CLAIMED')
-  const shelterName = (id: string) => shelters.find((shelter) => shelter.id === id)?.name ?? 'Unknown shelter'
-
-  return (
-    <article className="card point-card">
-      <header className="card-header">
-        <div>
-          <h2>{point.name}</h2>
-          <p className="muted"><MapPin size={16} /> {point.address}</p>
-        </div>
-        {canManage && <button className="icon-button" type="button" aria-label={`Edit ${point.name}`} onClick={onEditPoint}><Pencil size={18} /></button>}
-      </header>
-
-      {ITEM_TYPES.map((itemType) => {
-        const ofType = available.filter((bundle) => bundle.itemType === itemType)
-        return (
-          <section key={itemType} className="stock-row">
-            <h3>{itemLabel(itemType)} <span>{sum(ofType)}</span></h3>
-            <div className="size-chips">
-              {SIZES[itemType].map((size) => {
-                const qty = sum(ofType.filter((bundle) => bundle.size === size))
-                return <span key={size} className={qty ? 'size-chip' : 'size-chip empty'}>{size} <strong>{qty}</strong></span>
-              })}
-            </div>
-          </section>
-        )
-      })}
-
-      {awaitingPickup.length > 0 && <p className="muted small">{sum(awaitingPickup)} more items are claimed and waiting for pickup.</p>}
-
-      {canManage && (
-        <section className="bundle-list">
-          <h3>Bundles here</h3>
-          {[...available, ...awaitingPickup].length === 0 && <p className="muted small">No bundles at this point.</p>}
-          <ul>
-            {[...available, ...awaitingPickup].map((bundle) => (
-              <li key={bundle.id}>
-                <span>
-                  <strong>{bundle.qty} × {bundle.size} {itemLabel(bundle.itemType, bundle.qty)}</strong>
-                  <small>for {shelterName(bundle.targetShelterId)}</small>
-                </span>
-                <StatusBadge status={bundle.status} />
-                {bundle.status === 'AVAILABLE' && <button className="icon-button" type="button" aria-label={`Edit bundle ${bundle.id}`} onClick={() => onEditBundle(bundle)}><Pencil size={18} /></button>}
-              </li>
-            ))}
-          </ul>
-          <button className="btn btn-secondary btn-block" type="button" onClick={onAddBundle}><Plus size={20} /> Add bundle</button>
-        </section>
-      )}
-    </article>
-  )
-}
-
-function PointForm({ point, onClose }: { point?: CollectionPoint; onClose: () => void }) {
-  const toast = useToast()
-  const [name, setName] = useState(point?.name ?? '')
-  const [address, setAddress] = useState(point?.address ?? '')
-  const [busy, setBusy] = useState(false)
-
-  async function submit(event: FormEvent) {
-    event.preventDefault()
-    setBusy(true)
-    try {
-      if (point) await dataClient.models.CollectionPoint.update({ id: point.id, name, address })
-      else await dataClient.models.CollectionPoint.create({ name, address })
-      toast.show('success', point ? 'Collection point updated.' : 'Collection point added.')
-      onClose()
-    } catch (error) {
-      toast.show('error', friendlyMessage(error))
-      setBusy(false)
-    }
-  }
-
-  return (
-    <Modal title={point ? 'Edit collection point' : 'Add collection point'} onClose={onClose}>
-      <form className="form" onSubmit={submit}>
-        <label>Name<input required value={name} onChange={(event) => setName(event.target.value)} /></label>
-        <label>Address<input required value={address} onChange={(event) => setAddress(event.target.value)} /></label>
-        <button className="btn btn-primary btn-block" type="submit" disabled={busy}>{busy ? 'Saving…' : 'Save'}</button>
-      </form>
-    </Modal>
-  )
-}
-
-interface BundleFormProps {
-  bundle?: Bundle
-  pointId: string
-  points: CollectionPoint[]
-  shelters: Shelter[]
-  onClose: () => void
-  onConflict: () => void
-}
-
-function BundleForm({ bundle, pointId, points, shelters, onClose, onConflict }: BundleFormProps) {
-  const toast = useToast()
-  const [form, setForm] = useState({
-    pointId: bundle?.pointId ?? pointId,
-    itemType: bundle?.itemType ?? ('blanket' as ItemType),
-    size: bundle?.size ?? SIZES.blanket[0],
-    qty: String(bundle?.qty ?? 5),
-    targetShelterId: bundle?.targetShelterId ?? shelters[0]?.id ?? '',
-  })
-  const [busy, setBusy] = useState(false)
-
-  async function submit(event: FormEvent) {
-    event.preventDefault()
-    setBusy(true)
-    const input = { ...form, qty: Number(form.qty) }
-    try {
-      // Passing the version we loaded makes the edit fail if a volunteer claimed it meanwhile.
-      if (bundle) await dataClient.models.Bundle.update({ id: bundle.id, version: bundle.version, ...input })
-      else await dataClient.models.Bundle.create(input)
-      toast.show('success', bundle ? 'Bundle updated.' : 'Bundle added.')
-      onClose()
-    } catch (error) {
-      toast.show('error', friendlyMessage(error))
-      if (isAppError(error, 'CONFLICT')) { onConflict(); onClose() }
-      setBusy(false)
-    }
-  }
-
-  return (
-    <Modal title={bundle ? 'Edit bundle' : 'Add bundle'} onClose={onClose}>
-      <form className="form" onSubmit={submit}>
-        <label>Collection point
-          <select value={form.pointId} onChange={(event) => setForm({ ...form, pointId: event.target.value })}>
-            {points.map((point) => <option key={point.id} value={point.id}>{point.name}</option>)}
-          </select>
-        </label>
-        <div className="form-row">
-          <label>Item
-            <select value={form.itemType} onChange={(event) => {
-              const itemType = event.target.value as ItemType
-              setForm({ ...form, itemType, size: SIZES[itemType][0] })
-            }}>
-              {ITEM_TYPES.map((itemType) => <option key={itemType} value={itemType}>{itemLabel(itemType, 1)}</option>)}
-            </select>
-          </label>
-          <label>Size
-            <select value={form.size} onChange={(event) => setForm({ ...form, size: event.target.value })}>
-              {SIZES[form.itemType].map((size) => <option key={size}>{size}</option>)}
-            </select>
-          </label>
-          <label>Quantity<input type="number" min={1} max={10000} required inputMode="numeric" value={form.qty} onChange={(event) => setForm({ ...form, qty: event.target.value })} /></label>
-        </div>
-        <label>Deliver to
-          <select required value={form.targetShelterId} onChange={(event) => setForm({ ...form, targetShelterId: event.target.value })}>
-            {shelters.map((shelter) => <option key={shelter.id} value={shelter.id}>{shelter.name}</option>)}
-          </select>
-        </label>
-        <button className="btn btn-primary btn-block" type="submit" disabled={busy}>{busy ? 'Saving…' : 'Save bundle'}</button>
-      </form>
-    </Modal>
+      </section>
+    </main>
   )
 }
