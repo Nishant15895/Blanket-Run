@@ -513,6 +513,318 @@ test("non-admin users cannot suspend or reactivate accounts", async () => {
   assert.equal(users["volunteer-suspended"].accountStatus, "SUSPENDED");
 });
 
+test("admin approval creates one pickup task that volunteers can claim, complete, and see in history", async () => {
+  const users = {
+    "admin-1": {
+      userId: "admin-1",
+      email: "admin@example.org",
+      approvedRole: "ADMIN",
+      accountStatus: "ACTIVE",
+    },
+    "donor-1": {
+      userId: "donor-1",
+      email: "donor@example.org",
+      approvedRole: "DONOR",
+      accountStatus: "ACTIVE",
+    },
+    "volunteer-1": {
+      userId: "volunteer-1",
+      email: "volunteer@example.org",
+      approvedRole: "VOLUNTEER",
+      accountStatus: "ACTIVE",
+    },
+  };
+  const donations = {
+    "donation-1": {
+      donationId: "donation-1",
+      donorUserId: "donor-1",
+      preferredCentreId: "centre-1",
+      itemCategory: "BLANKET",
+      quantity: 2,
+      status: "PENDING",
+    },
+    "donation-rejected": {
+      donationId: "donation-rejected",
+      donorUserId: "donor-1",
+      preferredCentreId: "centre-1",
+      itemCategory: "JACKET",
+      quantity: 1,
+      status: "PENDING",
+    },
+    "donation-approved-before-deploy": {
+      donationId: "donation-approved-before-deploy",
+      donorUserId: "donor-1",
+      preferredCentreId: "centre-1",
+      itemCategory: "SWEATER",
+      quantity: 1,
+      status: "APPROVED",
+    },
+  };
+  const tasks = [];
+  let approvalCalls = 0;
+  const database = {
+    users: {
+      async getUser(userId) {
+        return users[userId] || null;
+      },
+    },
+    donations: {
+      async getDonation(donationId) {
+        return donations[donationId] ? { ...donations[donationId] } : null;
+      },
+      async approveAndAssignPickupTask({ donationId }) {
+        approvalCalls += 1;
+        const donation = donations[donationId];
+        donation.status = "PICKUP_ASSIGNED";
+        const task = {
+          taskId: `pickup-${donationId}`,
+          taskType: "DONATION_PICKUP",
+          relatedRecordId: donationId,
+          centreId: donation.preferredCentreId,
+          status: "OPEN",
+          createdAt: "2026-12-19T10:00:00.000Z",
+        };
+        tasks.push(task);
+        return { donation: { ...donation }, task: { ...task } };
+      },
+      async assignPickupTask({ donationId, centreId }) {
+        const donation = donations[donationId];
+        donation.status = "PICKUP_ASSIGNED";
+        const task = {
+          taskId: `pickup-${donationId}`,
+          taskType: "DONATION_PICKUP",
+          relatedRecordId: donationId,
+          centreId,
+          status: "OPEN",
+          createdAt: "2026-12-19T10:00:00.000Z",
+        };
+        tasks.push(task);
+        return { donation: { ...donation }, task: { ...task } };
+      },
+      async updateStatus({ donationId, status }) {
+        donations[donationId].status = status;
+        return { ...donations[donationId] };
+      },
+      async listByDonor({ donorUserId }) {
+        return {
+          items: Object.values(donations).filter((donation) => donation.donorUserId === donorUserId),
+          nextKey: undefined,
+        };
+      },
+    },
+    tasks: {
+      async listByStatus({ status }) {
+        return { items: tasks.filter((task) => task.status === status), nextKey: undefined };
+      },
+      async listByVolunteer({ volunteerUserId, status }) {
+        return {
+          items: tasks.filter((task) => (
+            task.volunteerUserId === volunteerUserId && task.status === status
+          )),
+          nextKey: undefined,
+        };
+      },
+      async claimTask({ taskId, volunteerUserId }) {
+        const task = tasks.find((item) => item.taskId === taskId);
+        task.status = "CLAIMED";
+        task.volunteerUserId = volunteerUserId;
+        return { ...task };
+      },
+      async getTask(taskId) {
+        const task = tasks.find((item) => item.taskId === taskId);
+        return task ? { ...task } : null;
+      },
+      async updateStatus({ taskId, status }) {
+        const task = tasks.find((item) => item.taskId === taskId);
+        task.status = status;
+        return { ...task };
+      },
+      async completeDonationPickup({ taskId }) {
+        const task = tasks.find((item) => item.taskId === taskId);
+        task.status = "COMPLETED";
+        donations[task.relatedRecordId].status = "PICKED_UP";
+        return { task: { ...task }, donation: { ...donations[task.relatedRecordId] } };
+      },
+    },
+    requests: {
+      async startDeliveryTask({ taskId }) {
+        const task = tasks.find((item) => item.taskId === taskId);
+        task.status = "IN_PROGRESS";
+        return { task: { ...task } };
+      },
+      async completeDeliveryTask({ taskId }) {
+        const task = tasks.find((item) => item.taskId === taskId);
+        task.status = "COMPLETED";
+        return { task: { ...task } };
+      },
+    },
+  };
+  const tokenUsers = {
+    "admin-token": "admin-1",
+    "donor-token": "donor-1",
+    "volunteer-token": "volunteer-1",
+  };
+  const handler = createHandler({
+    aws: {},
+    database,
+    cognito: {},
+    uploads: {},
+    environment: {},
+    verifyToken: async (token) => {
+      const user = users[tokenUsers[token]];
+      return cognitoClaims({ sub: user.userId, email: user.email });
+    },
+    logger: { error() {} },
+  });
+  function request(method, rawPath, token, body) {
+    return handler({
+      version: "2.0",
+      rawPath,
+      headers: { authorization: `Bearer ${token}` },
+      requestContext: { http: { method } },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+  }
+
+  const forbiddenApproval = await request(
+    "PATCH",
+    "/admin/donations/donation-1/status",
+    "volunteer-token",
+    { status: "APPROVED" }
+  );
+  assert.equal(forbiddenApproval.statusCode, 403);
+  assert.equal(approvalCalls, 0);
+
+  const approval = await request(
+    "PATCH",
+    "/admin/donations/donation-1/status",
+    "admin-token",
+    { status: "APPROVED" }
+  );
+  assert.equal(approval.statusCode, 200);
+  assert.equal(JSON.parse(approval.body).data.status, "PICKUP_ASSIGNED");
+  assert.equal(tasks.length, 1);
+
+  const approvalRetry = await request(
+    "PATCH",
+    "/admin/donations/donation-1/status",
+    "admin-token",
+    { status: "APPROVED" }
+  );
+  assert.equal(approvalRetry.statusCode, 200);
+  assert.equal(approvalCalls, 1);
+  assert.equal(tasks.length, 1);
+
+  const rejection = await request(
+    "PATCH",
+    "/admin/donations/donation-rejected/status",
+    "admin-token",
+    { status: "REJECTED" }
+  );
+  assert.equal(rejection.statusCode, 200);
+  assert.equal(JSON.parse(rejection.body).data.status, "REJECTED");
+  assert.equal(tasks.length, 1);
+
+  const legacyPickup = await request(
+    "POST",
+    "/admin/donations/donation-approved-before-deploy/pickup-task",
+    "admin-token",
+    { locations: { pickup: "Donor address", dropoff: "centre-1" } }
+  );
+  assert.equal(legacyPickup.statusCode, 201);
+  assert.equal(JSON.parse(legacyPickup.body).data.donation.status, "PICKUP_ASSIGNED");
+  assert.equal(tasks.length, 2);
+
+  const available = await request(
+    "GET",
+    "/volunteer/tasks/available",
+    "volunteer-token"
+  );
+  assert.deepEqual(
+    JSON.parse(available.body).data.items.map((task) => task.taskId).sort(),
+    ["pickup-donation-1", "pickup-donation-approved-before-deploy"].sort()
+  );
+
+  const unauthorizedTasks = await request(
+    "GET",
+    "/volunteer/tasks/available",
+    "admin-token"
+  );
+  assert.equal(unauthorizedTasks.statusCode, 403);
+
+  const pickupTaskId = "pickup-donation-1";
+  const claim = await request(
+    "POST",
+    `/volunteer/tasks/${pickupTaskId}/claim`,
+    "volunteer-token"
+  );
+  assert.equal(claim.statusCode, 200);
+  const assigned = await request(
+    "GET",
+    "/volunteer/tasks/assigned",
+    "volunteer-token"
+  );
+  assert.equal(JSON.parse(assigned.body).data.items[0].status, "CLAIMED");
+
+  const startPickup = await request(
+    "PATCH",
+    `/volunteer/tasks/${pickupTaskId}/status`,
+    "volunteer-token",
+    { status: "IN_PROGRESS" }
+  );
+  assert.equal(startPickup.statusCode, 200);
+  const completePickup = await request(
+    "PATCH",
+    `/volunteer/tasks/${pickupTaskId}/status`,
+    "volunteer-token",
+    { status: "COMPLETED" }
+  );
+  assert.equal(completePickup.statusCode, 200);
+  assert.equal(donations["donation-1"].status, "PICKED_UP");
+
+  tasks.push({
+    taskId: "delivery-1",
+    taskType: "DONATION_DELIVERY",
+    relatedRecordId: "request-1",
+    centreId: "centre-1",
+    status: "OPEN",
+    createdAt: "2026-12-19T10:01:00.000Z",
+  });
+  const deliveryAvailable = await request(
+    "GET",
+    "/volunteer/tasks/available",
+    "volunteer-token"
+  );
+  assert.ok(JSON.parse(deliveryAvailable.body).data.items.some((task) => task.taskId === "delivery-1"));
+  await request("POST", "/volunteer/tasks/delivery-1/claim", "volunteer-token");
+  const startDelivery = await request(
+    "PATCH",
+    "/volunteer/tasks/delivery-1/status",
+    "volunteer-token",
+    { status: "IN_PROGRESS" }
+  );
+  assert.equal(startDelivery.statusCode, 200);
+  const completeDelivery = await request(
+    "PATCH",
+    "/volunteer/tasks/delivery-1/status",
+    "volunteer-token",
+    { status: "COMPLETED" }
+  );
+  assert.equal(completeDelivery.statusCode, 200);
+  const history = await request(
+    "GET",
+    "/volunteer/tasks/history",
+    "volunteer-token"
+  );
+  assert.deepEqual(
+    JSON.parse(history.body).data.items.map((task) => task.taskId).sort(),
+    ["delivery-1", pickupTaskId].sort()
+  );
+
+  const donorDonations = await request("GET", "/donations", "donor-token");
+  assert.equal(JSON.parse(donorDonations.body).data.items[0].status, "PICKED_UP");
+});
+
 test("registration creates a pending user only after successful OTP verification", async () => {
   let recovery = null;
   let createCount = 0;

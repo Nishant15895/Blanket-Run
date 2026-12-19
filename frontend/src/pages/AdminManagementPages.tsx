@@ -9,6 +9,7 @@ import {
   listUsers,
   reactivateVolunteer,
   suspendVolunteer,
+  assignAdminDonationPickupTask,
   updateAdminDonationStatus,
   updateCentreStatus,
   type AdminCentre,
@@ -150,7 +151,8 @@ export function DonationManagementPage() {
     setBusyDonationId(donation.donationId)
     try {
       const updated = await updateAdminDonationStatus(donation.donationId, status)
-      if (updated.status !== status) {
+      const expectedStatus = status === 'APPROVED' ? 'PICKUP_ASSIGNED' : 'REJECTED'
+      if (updated.status !== expectedStatus) {
         throw new Error('The donation status was not updated.')
       }
       setDonations((current) => current?.map((item) =>
@@ -158,8 +160,37 @@ export function DonationManagementPage() {
       ) ?? null)
       toast.show(
         'success',
-        status === 'APPROVED' ? 'Donation approved.' : 'Donation rejected.'
+        status === 'APPROVED'
+          ? 'Donation approved and pickup task made available to volunteers.'
+          : 'Donation rejected.'
       )
+    } catch (actionError) {
+      toast.show('error', friendlyMessage(actionError))
+    } finally {
+      setBusyDonationId(null)
+    }
+  }
+
+  async function makePickupAvailable(donation: AdminDonation) {
+    if (!donation.preferredCentreId) {
+      toast.show('error', 'This donation has no collection centre assigned.')
+      return
+    }
+
+    setBusyDonationId(donation.donationId)
+    try {
+      const centre = centreById.get(donation.preferredCentreId)
+      const result = await assignAdminDonationPickupTask(donation.donationId, {
+        ...(donation.pickupAddress ? { pickup: donation.pickupAddress } : {}),
+        dropoff: centre?.address ?? donation.preferredCentreId,
+      })
+      if (result.donation.status !== 'PICKUP_ASSIGNED' || result.task.status !== 'OPEN') {
+        throw new Error('The pickup task was not made available.')
+      }
+      setDonations((current) => current?.map((item) =>
+        item.donationId === result.donation.donationId ? result.donation : item
+      ) ?? null)
+      toast.show('success', 'Pickup task created and made available to volunteers.')
     } catch (actionError) {
       toast.show('error', friendlyMessage(actionError))
     } finally {
@@ -309,6 +340,17 @@ export function DonationManagementPage() {
                               {busyDonationId === donation.donationId ? 'Updating…' : 'Reject'}
                             </button>
                           </div>
+                        ) : donation.status === 'APPROVED' ? (
+                          <button
+                            className="btn btn-primary"
+                            type="button"
+                            disabled={busyDonationId !== null}
+                            onClick={() => void makePickupAvailable(donation)}
+                          >
+                            {busyDonationId === donation.donationId
+                              ? 'Creating…'
+                              : 'Create pickup task'}
+                          </button>
                         ) : '—'}
                       </td>
                     </tr>

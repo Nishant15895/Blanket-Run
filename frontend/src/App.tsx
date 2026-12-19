@@ -16,7 +16,6 @@ import { LoginPage, SignupPage } from './pages/AuthPages'
 import DashboardPage from './pages/DashboardPage'
 import ShelterNeedsPage from './pages/ShelterNeedsPage'
 import PickupBoardPage from './pages/PickupBoardPage'
-import MyRoutePage from './pages/MyRoutePage'
 import CentreProfilePage from './pages/CentreProfilePage'
 import AdminPage from './pages/AdminPage'
 import {
@@ -33,7 +32,6 @@ const PAGE_COMPONENTS: Record<string, () => ReactNode> = {
   '/needs': ShelterNeedsPage,
   '/centre/profile': CentreProfilePage,
   '/board': PickupBoardPage,
-  '/route': MyRoutePage,
   '/admin': AdminPage,
   '/admin/donations': DonationManagementPage,
   '/admin/volunteers': VolunteerManagementPage,
@@ -101,6 +99,8 @@ function Routes() {
   if (path === '/dashboard' && user && user.role !== 'DONOR') {
     return <Redirect to={homePathFor(user.role)} />
   }
+
+  if (path === '/route') return <Redirect to="/board" />
 
   const page = APP_PAGES.find((entry) => entry.path === path)
   const Page = PAGE_COMPONENTS[path]

@@ -412,6 +412,58 @@ test("task claim condition and activity log are written in one transaction", asy
   assert.equal(result.volunteerUserId, "volunteer-1");
 });
 
+test("concurrent volunteers cannot claim the same open task", async () => {
+  const task = {
+    taskId: "task-concurrent",
+    taskType: "DONATION_PICKUP",
+    relatedRecordId: "donation-1",
+    centreId: "centre-1",
+    status: "OPEN",
+    statusCreatedAt: "OPEN#2026-12-17T05:00:00.000Z#task-concurrent",
+    createdAt: "2026-12-17T05:00:00.000Z",
+  };
+  let storedTask = { ...task };
+  const client = createMockClient((command) => {
+    if (command instanceof GetCommand) return { Item: { ...storedTask } };
+    if (command instanceof TransactWriteCommand) {
+      const update = command.input.TransactItems[0].Update;
+      if (storedTask.status !== "OPEN") {
+        const conflict = new Error("Task was already claimed");
+        conflict.name = "TransactionCanceledException";
+        conflict.CancellationReasons = [{ Code: "ConditionalCheckFailed" }];
+        throw conflict;
+      }
+      storedTask = {
+        ...storedTask,
+        status: "CLAIMED",
+        volunteerUserId: update.ExpressionAttributeValues[":volunteerUserId"],
+        statusCreatedAt: update.ExpressionAttributeValues[":statusCreatedAt"],
+      };
+      return {};
+    }
+    throw new Error(`Unexpected command: ${command.constructor.name}`);
+  });
+  const db = createDb(client);
+
+  const results = await Promise.allSettled([
+    db.tasks.claimTask({
+      taskId: task.taskId,
+      volunteerUserId: "volunteer-1",
+      actor: { actorUserId: "volunteer-1", actorRole: "VOLUNTEER" },
+    }),
+    db.tasks.claimTask({
+      taskId: task.taskId,
+      volunteerUserId: "volunteer-2",
+      actor: { actorUserId: "volunteer-2", actorRole: "VOLUNTEER" },
+    }),
+  ]);
+
+  assert.equal(results.filter((result) => result.status === "fulfilled").length, 1);
+  assert.equal(results.filter((result) => result.status === "rejected").length, 1);
+  assert.ok(["volunteer-1", "volunteer-2"].includes(storedTask.volunteerUserId));
+  assert.equal(storedTask.status, "CLAIMED");
+});
+
 test("pickup assignment updates the donation, checks the centre and creates a task atomically", async () => {
   const donation = {
     donationId: "donation-1",
@@ -442,6 +494,117 @@ test("pickup assignment updates the donation, checks the centre and creates a ta
   assert.equal(items[2].Put.Item.relatedRecordId, donation.donationId);
   assert.equal(items[2].Put.Item.quantity, donation.quantity);
   assert.equal(result.task.taskType, "DONATION_PICKUP");
+});
+
+test("pending donation approval atomically creates an open pickup task and updates the donation", async () => {
+  const donation = {
+    donationId: "donation-approval-1",
+    donorUserId: "donor-1",
+    itemCategory: "BLANKET",
+    quantity: 2,
+    condition: "GOOD",
+    pickupAddress: {
+      line1: "1 Donor Road",
+      city: "Bengaluru",
+      region: "Karnataka",
+      postalCode: "560001",
+      country: "IN",
+    },
+    preferredCentreId: "centre-1",
+    status: "PENDING",
+    statusCreatedAt: "PENDING#2026-12-16T05:00:00.000Z#donation-approval-1",
+    createdAt: "2026-12-16T05:00:00.000Z",
+  };
+  const centre = {
+    centreId: "centre-1",
+    name: "Central Centre",
+    status: "ACTIVE",
+    address: {
+      line1: "2 Centre Road",
+      city: "Bengaluru",
+      region: "Karnataka",
+      postalCode: "560002",
+      country: "IN",
+    },
+  };
+  let getCount = 0;
+  const client = createMockClient((command) => {
+    if (command instanceof GetCommand) {
+      getCount += 1;
+      if (getCount === 1) return { Item: donation };
+      if (getCount === 2) return { Item: centre };
+      return {
+        Item: {
+          ...donation,
+          status: "PICKUP_ASSIGNED",
+          statusCreatedAt: "PICKUP_ASSIGNED#2026-12-16T05:00:00.000Z#donation-approval-1",
+        },
+      };
+    }
+    if (command instanceof TransactWriteCommand) return {};
+    throw new Error(`Unexpected command: ${command.constructor.name}`);
+  });
+  const db = createDb(client);
+
+  const result = await db.donations.approveAndAssignPickupTask({
+    donationId: donation.donationId,
+    actor: { actorUserId: "admin-1", actorRole: "ADMIN" },
+  });
+
+  const transaction = client.calls.find((command) => command instanceof TransactWriteCommand);
+  const items = transaction.input.TransactItems;
+  assert.equal(items.length, 6);
+  assert.match(items[0].Update.ConditionExpression, /#status = :expectedStatus/);
+  assert.equal(items[0].Update.ExpressionAttributeValues[":expectedStatus"], "PENDING");
+  assert.equal(items[0].Update.ExpressionAttributeValues[":status"], "PICKUP_ASSIGNED");
+  assert.equal(items[1].ConditionCheck.TableName, "Centres");
+  assert.equal(items[2].Put.Item.status, "OPEN");
+  assert.equal(items[2].Put.Item.relatedRecordId, donation.donationId);
+  assert.deepEqual(items[2].Put.Item.locations, {
+    pickup: donation.pickupAddress,
+    dropoff: centre.address,
+  });
+  assert.deepEqual(
+    items.slice(3).map((item) => item.Put.Item.eventType),
+    ["DONATION_APPROVED", "DONATION_PICKUP_ASSIGNED", "TASK_CREATED"]
+  );
+  assert.equal(result.donation.status, "PICKUP_ASSIGNED");
+  assert.equal(result.task.status, "OPEN");
+});
+
+test("failed approval transaction does not report donation approval or task creation", async () => {
+  const donation = {
+    donationId: "donation-failed-approval",
+    preferredCentreId: "centre-1",
+    pickupAddress: "1 Donor Road, Bengaluru",
+    status: "PENDING",
+    statusCreatedAt: "PENDING#2026-12-16T05:00:00.000Z#donation-failed-approval",
+    createdAt: "2026-12-16T05:00:00.000Z",
+  };
+  const centre = { centreId: "centre-1", status: "ACTIVE" };
+  const client = createMockClient((command, call) => {
+    if (command instanceof GetCommand) return { Item: call === 1 ? donation : centre };
+    if (command instanceof TransactWriteCommand) {
+      const failure = new Error("Transaction was cancelled");
+      failure.name = "TransactionCanceledException";
+      failure.CancellationReasons = [{ Code: "ConditionalCheckFailed" }];
+      throw failure;
+    }
+    throw new Error(`Unexpected command: ${command.constructor.name}`);
+  });
+  const db = createDb(client);
+
+  await assert.rejects(
+    db.donations.approveAndAssignPickupTask({
+      donationId: donation.donationId,
+      actor: { actorUserId: "admin-1", actorRole: "ADMIN" },
+    }),
+    ConflictError
+  );
+  assert.equal(client.calls.filter((command) => command instanceof TransactWriteCommand).length, 1);
+  assert.equal(client.calls.length, 3);
+  assert.equal(client.calls[2].input.TransactItems.some((item) => item.Put?.TableName === "Tasks"), true);
+  assert.equal(client.calls[2].input.TransactItems.some((item) => item.Update?.TableName === "Donations"), true);
 });
 
 test("pickup completion updates task and donation status in one transaction", async () => {
