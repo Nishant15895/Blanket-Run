@@ -55,14 +55,16 @@ export default function AppShell({ children }: { children: ReactNode }) {
 
       <main className="app-main">{children}</main>
 
-      <footer className="app-footer">
-        <span>Blanket Run · demo data lives in this browser</span>
-        <button type="button" className="link-button" onClick={() => {
-          if (window.confirm('Reset all demo data in every open tab?')) void dataClient.demo.reset()
-        }}>
-          <RotateCcw size={14} /> Reset demo data
-        </button>
-      </footer>
+      {import.meta.env.DEV && (
+        <footer className="app-footer">
+          <span>Blanket Run · demo data lives in this browser</span>
+          <button type="button" className="link-button" onClick={() => {
+            if (window.confirm('Reset all demo data in every open tab?')) void dataClient.demo.reset()
+          }}>
+            <RotateCcw size={14} /> Reset demo data
+          </button>
+        </footer>
+      )}
     </div>
   )
 }

@@ -251,10 +251,10 @@ export default function DashboardPage() {
         .donation-top { display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap; }
         .donation-meta { display:flex; gap:16px; flex-wrap:wrap; font-size:13px; opacity:.75; margin-top:12px; }
         .donor-status { display:inline-flex; align-items:center; padding:5px 10px; border:1px solid transparent; border-radius:20px; font-size:12px; font-weight:700; }
-        .donor-status-pending { background:var(--warning-bg); color:var(--warning); }
-        .donor-status-approved, .donor-status-pickup { background:var(--info-bg); color:var(--info); }
-        .donor-status-received { background:var(--success-bg); color:var(--success); }
-        .donor-status-rejected, .donor-status-cancelled { background:var(--danger-bg); color:var(--danger); }
+        .donor-dashboard .donor-status-pending { background-color:#5a3b0b; border-color:#95651a; color:#ffe0a3; opacity:1; }
+        .donor-dashboard .donor-status-approved, .donor-dashboard .donor-status-pickup { background-color:#183a54; border-color:#315f80; color:#c4e6ff; opacity:1; }
+        .donor-dashboard .donor-status-received { background-color:#173b2a; border-color:#2d7549; color:#b6efc8; opacity:1; }
+        .donor-dashboard .donor-status-rejected, .donor-dashboard .donor-status-cancelled { background-color:#4a211d; border-color:#843c33; color:#ffc2b8; opacity:1; }
         .donor-message { display:flex; align-items:flex-start; gap:10px; padding:12px 14px; border:1px solid var(--border); border-radius:10px; margin:12px 0; background:var(--surface-2); color:var(--text); }
         .donor-success { border-color:var(--success); background:var(--success-bg); color:var(--success); }
         .donor-success svg { flex:0 0 auto; margin-top:1px; color:var(--success); }
