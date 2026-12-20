@@ -94,7 +94,9 @@ function createRequestsRepository(dependencies) {
   }
 
   async function listByShelter({ shelterUserId, limit, nextKey }) {
-    return queryPage(client, {
+    // shelter-created-index projects only some attributes (no deliveryAddress / deliveredQty),
+    // so read each request in full from the base table.
+    const page = await queryPage(client, {
       TableName: tableName,
       IndexName: "shelter-created-index",
       KeyConditionExpression: "#shelterUserId = :shelterUserId",
@@ -102,6 +104,10 @@ function createRequestsRepository(dependencies) {
       ExpressionAttributeValues: { ":shelterUserId": requireString(shelterUserId, "shelterUserId") },
       ScanIndexForward: false,
     }, { limit, nextKey });
+    const items = await Promise.all(page.items.map(async (item) => (
+      (await getRequest(item.requestId)) || item
+    )));
+    return { ...page, items };
   }
 
   async function listByStatus({ status, limit, nextKey }) {
