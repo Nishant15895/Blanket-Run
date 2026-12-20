@@ -9,6 +9,7 @@ const {
   UpdateCommand,
 } = require("@aws-sdk/lib-dynamodb");
 const { createActivityLogsRepository } = require("./activityLogs");
+const { createCentreNeedsRepository } = require("./centreNeeds");
 const { createCentresRepository } = require("./centres");
 const { createDonationsRepository } = require("./donations");
 const { createInventoryRepository } = require("./inventory");
@@ -59,6 +60,7 @@ function createDatabase(options = {}) {
 
   return Object.freeze({
     activityLogs: createActivityLogsRepository(dependencies),
+    centreNeeds: createCentreNeedsRepository(dependencies),
     centres: createCentresRepository(dependencies),
     donations: createDonationsRepository(dependencies),
     inventory: createInventoryRepository(dependencies),
