@@ -42,6 +42,7 @@ On AWS Lambda, session cookies are emitted with `SameSite=None; Secure; HttpOnly
 | `POST /donations` | DONOR | Create a PENDING donation. The donor identity is derived from the verified token; photo keys must be under that donor's upload prefix. Categories accept `Blankets`, `Jackets`, `Sweaters`, and `Other winter essentials` (stored as canonical keys); `Gently used` maps to `GOOD`, and `New` maps to `NEW`. Use the `centreId` from `GET /centres` as `preferredCentreId`. |
 | `GET /donations` | DONOR | List only the caller's donations. |
 | `GET /donations/{donationId}` | DONOR | Get a donation only if owned by the caller. |
+| `GET /donations/{donationId}/photos` | DONOR owner, ADMIN, assigned active CENTRE manager (approved/pickup/received status) | Read the full donation record and return `{ photos: [{ url }], expiresIn: 300 }` using private S3 presigned GET links. URLs are not persisted; the response is not cacheable. Returns 404 for inaccessible or missing donations. |
 | `PATCH /donations/{donationId}/cancel` | DONOR | Cancel an eligible PENDING or APPROVED donation. |
 
 ### Admin

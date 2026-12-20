@@ -1,0 +1,5 @@
+.donation-photos { display: grid; gap: 8px; margin-block: 12px; max-width: 100%; }
+.donation-photos > strong { font-size: 0.85rem; }
+.donation-photo-grid { display: flex; flex-wrap: wrap; gap: 8px; }
+.donation-photo-grid img { display: block; width: 100px; height: 100px; object-fit: contain; border: 1px solid var(--border, #ddd); border-radius: 8px; }
+.donation-photos button { justify-self: start; font: inherit; font-size: 0.8rem; padding: 5px 9px; background: var(--surface, #fff); color: inherit; border: 1px solid var(--border, #ddd); border-radius: 6px; cursor: pointer; }

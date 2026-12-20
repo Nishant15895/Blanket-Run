@@ -1,7 +1,7 @@
 "use strict";
 
 const crypto = require("node:crypto");
-const { PutObjectCommand } = require("@aws-sdk/client-s3");
+const { PutObjectCommand, GetObjectCommand } = require("@aws-sdk/client-s3");
 const { getSignedUrl } = require("@aws-sdk/s3-request-presigner");
 const { HttpError } = require("../utils/errors");
 
@@ -50,7 +50,25 @@ function createUploadService({ s3Client, environment = process.env, presign = ge
     };
   }
 
-  return { createDonationUpload };
+  async function createDonationPhotoLinks(donation) {
+    const prefix = `donations/${donation.donorUserId}/`;
+    const keys = Array.isArray(donation.photoUrls) ? donation.photoUrls : [];
+    // Sign only stored keys owned by this donation's donor; never sign a client-supplied key.
+    const safeKeys = keys.filter((key) => typeof key === "string"
+      && key.startsWith(prefix)
+      && /^[a-zA-Z0-9_-]+\.(jpg|png|webp)$/.test(key.slice(prefix.length))).slice(0, 10);
+    if (!safeKeys.length) return { photos: [], expiresIn: URL_EXPIRY_SECONDS };
+    const bucket = environment.S3_BUCKET_NAME;
+    if (!bucket) throw new Error("S3_BUCKET_NAME is not configured");
+    const photos = await Promise.all(safeKeys.map(async (key) => ({
+      url: await presign(s3Client, new GetObjectCommand({ Bucket: bucket, Key: key }), {
+        expiresIn: URL_EXPIRY_SECONDS,
+      }),
+    })));
+    return { photos, expiresIn: URL_EXPIRY_SECONDS };
+  }
+
+  return { createDonationUpload, createDonationPhotoLinks };
 }
 
 module.exports = { MAX_FILE_SIZE_BYTES, createUploadService };
