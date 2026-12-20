@@ -551,6 +551,8 @@ test("admin approval creates one pickup task that volunteers claim and complete 
       preferredCentreId: "centre-1",
       itemCategory: "BLANKET",
       quantity: 2,
+      pickupAddress: "1 Donor Road",
+      description: "Two wool blankets",
       status: "PENDING",
     },
     "donation-rejected": {
@@ -576,6 +578,16 @@ test("admin approval creates one pickup task that volunteers claim and complete 
     users: {
       async getUser(userId) {
         return users[userId] || null;
+      },
+    },
+    centres: {
+      async getCentre(centreId) {
+        return {
+          centreId,
+          name: `Centre ${centreId}`,
+          status: "ACTIVE",
+          address: { line1: "9 Centre St", city: "Sydney", region: "NSW", postalCode: "2000", country: "AU" },
+        };
       },
     },
     donations: {
@@ -682,6 +694,11 @@ test("admin approval creates one pickup task that volunteers claim and complete 
       },
     },
     requests: {
+      async getRequest(requestId) {
+        return requestId === "request-1"
+          ? { requestId, itemCategory: "JACKET", shelterName: "Hope Shelter", deliveryAddress: "5 Shelter Lane" }
+          : null;
+      },
       async startDeliveryTask({ taskId }) {
         const task = tasks.find((item) => item.taskId === taskId);
         task.status = "IN_PROGRESS";
@@ -780,6 +797,17 @@ test("admin approval creates one pickup task that volunteers claim and complete 
     JSON.parse(available.body).data.items.map((task) => task.taskId).sort(),
     ["pickup-donation-1", "pickup-donation-approved-before-deploy"].sort()
   );
+  const volunteerView = JSON.parse(available.body).data.items
+    .find((task) => task.taskId === "pickup-donation-1");
+  assert.equal(volunteerView.goods.itemCategory, donations["donation-1"].itemCategory);
+  assert.equal(volunteerView.goods.quantity, donations["donation-1"].quantity);
+  assert.deepEqual(volunteerView.pickupAddress, donations["donation-1"].pickupAddress);
+  assert.equal(volunteerView.goods.description, "Two wool blankets");
+  assert.equal(volunteerView.dropoffAddress.line1, "9 Centre St");
+  assert.equal(volunteerView.dropoffName, "Centre centre-1");
+  for (const hidden of ["relatedRecordId", "centreId", "volunteerUserId", "donorUserId", "locations"]) {
+    assert.equal(hidden in volunteerView, false, `${hidden} must not be shown to volunteers`);
+  }
 
   const unauthorizedTasks = await request(
     "GET",
@@ -886,7 +914,12 @@ test("admin approval creates one pickup task that volunteers claim and complete 
     "/volunteer/tasks/available",
     "volunteer-token"
   );
-  assert.ok(JSON.parse(deliveryAvailable.body).data.items.some((task) => task.taskId === "delivery-1"));
+  const deliveryView = JSON.parse(deliveryAvailable.body).data.items.find((task) => task.taskId === "delivery-1");
+  assert.ok(deliveryView);
+  assert.equal(deliveryView.goods.itemCategory, "JACKET");
+  assert.equal(deliveryView.pickupAddress.line1, "9 Centre St");
+  assert.equal(deliveryView.dropoffAddress, "5 Shelter Lane");
+  assert.equal(deliveryView.dropoffName, "Hope Shelter");
   await request("POST", "/volunteer/tasks/delivery-1/claim", "volunteer-token");
   const startDelivery = await request(
     "PATCH",
@@ -1944,4 +1977,102 @@ test("cookie-authenticated writes require an allowed Origin", async () => {
   });
   assert.equal(response.statusCode, 403);
   assert.equal(logoutCalled, false);
+});
+
+test("centre needs API: centres publish and close their own needs, only donors browse open needs", async () => {
+  const users = {
+    "donor-1": { userId: "donor-1", email: "donor@example.org", approvedRole: "DONOR", accountStatus: "ACTIVE" },
+    "volunteer-1": { userId: "volunteer-1", email: "volunteer@example.org", approvedRole: "VOLUNTEER", accountStatus: "ACTIVE" },
+    "admin-1": { userId: "admin-1", email: "admin@example.org", approvedRole: "ADMIN", accountStatus: "ACTIVE" },
+    "centre-manager-1": { userId: "centre-manager-1", email: "centre@example.org", approvedRole: "CENTRE", accountStatus: "ACTIVE", centreId: "centre-1" },
+    "shelter-1": { userId: "shelter-1", email: "shelter@example.org", approvedRole: "CENTRE", accountStatus: "ACTIVE", organisationName: "Hope" },
+  };
+  const created = [];
+  const closed = [];
+  const database = {
+    users: { async getUser(userId) { return users[userId] || null; } },
+    centres: {
+      async getCentre(centreId) {
+        return { centreId, name: "North Centre", status: "ACTIVE", managerUserId: "centre-manager-1" };
+      },
+    },
+    centreNeeds: {
+      async createNeeds({ centreId, items }) {
+        const needs = items.map((item, index) => ({ needId: `need-${index + 1}`, centreId, ...item, status: "OPEN" }));
+        created.push(...needs);
+        return needs;
+      },
+      async listByCentre({ centreId, status }) {
+        return created.filter((need) => need.centreId === centreId && (!status || need.status === status));
+      },
+      async closeNeed({ needId, centreId }) {
+        closed.push({ needId, centreId });
+        return { needId, status: "CLOSED" };
+      },
+      async listOpen() {
+        return created.map((need) => ({ ...need, centreName: "North Centre", remainingQty: need.requestedQty }));
+      },
+    },
+  };
+  const tokenUsers = {
+    "donor-token": "donor-1",
+    "volunteer-token": "volunteer-1",
+    "admin-token": "admin-1",
+    "centre-token": "centre-manager-1",
+    "shelter-token": "shelter-1",
+  };
+  const handler = createHandler({
+    aws: {},
+    database,
+    cognito: {},
+    uploads: {},
+    environment: {},
+    verifyToken: async (token) => {
+      const user = users[tokenUsers[token]];
+      return cognitoClaims({ sub: user.userId, email: user.email });
+    },
+    logger: { error() {} },
+  });
+  function request(method, rawPath, token, body) {
+    const [path, search = ""] = rawPath.split("?");
+    return handler({
+      version: "2.0",
+      rawPath: path,
+      headers: { authorization: `Bearer ${token}` },
+      requestContext: { http: { method } },
+      ...(search ? { queryStringParameters: Object.fromEntries(new URLSearchParams(search)) } : {}),
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+  }
+
+  const sent = await request("POST", "/centre/needs", "centre-token", {
+    items: [{ itemCategory: "SWEATER", requestedQty: 10 }, { itemCategory: "BLANKET", requestedQty: 5 }],
+  });
+  assert.equal(sent.statusCode, 201);
+  assert.equal(JSON.parse(sent.body).data.items.length, 2);
+  assert.equal(JSON.parse(sent.body).data.items[0].centreName, "North Centre");
+  assert.equal(created[0].centreId, "centre-1");
+
+  // A centre account without a physical centre cannot publish needs.
+  assert.equal((await request("POST", "/centre/needs", "shelter-token", { itemCategory: "SWEATER", requestedQty: 1 })).statusCode, 403);
+  for (const token of ["donor-token", "volunteer-token", "admin-token"]) {
+    assert.equal((await request("POST", "/centre/needs", token, { itemCategory: "SWEATER", requestedQty: 1 })).statusCode, 403);
+  }
+
+  const own = await request("GET", "/centre/needs", "centre-token");
+  assert.equal(own.statusCode, 200);
+  assert.equal(JSON.parse(own.body).data.items.length, 2);
+  assert.equal((await request("GET", "/centre/needs?status=BAD", "centre-token")).statusCode, 400);
+
+  const donorView = await request("GET", "/needs", "donor-token");
+  assert.equal(donorView.statusCode, 200);
+  assert.equal(JSON.parse(donorView.body).data.items.length, 2);
+  for (const token of ["volunteer-token", "admin-token", "centre-token"]) {
+    assert.equal((await request("GET", "/needs", token)).statusCode, 403);
+  }
+
+  const close = await request("PATCH", "/centre/needs/need-1/close", "centre-token");
+  assert.equal(close.statusCode, 200);
+  assert.deepEqual(closed, [{ needId: "need-1", centreId: "centre-1" }]);
+  assert.equal((await request("PATCH", "/centre/needs/need-1/close", "donor-token")).statusCode, 403);
 });
