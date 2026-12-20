@@ -334,7 +334,7 @@ export default function PickupBoardPage() {
               )}
 
               {tab === 'assigned'
-                && task.status === 'CLAIMED'
+                && (task.status === 'CLAIMED' || task.status === 'IN_PROGRESS')
                 && task.taskType === 'DONATION_PICKUP' && (
                 <button
                   className="btn btn-primary btn-block"
