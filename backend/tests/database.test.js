@@ -43,6 +43,244 @@ function createDb(client, overrides = {}) {
   });
 }
 
+function makePickupRepairFixture(stage = "unconfirmed", options = {}) {
+  const taskCreatedAt = "2026-12-16T00:00:00.000Z";
+  const donationCreatedAt = "2026-12-15T00:00:00.000Z";
+  const taskId = "repair-task";
+  const donationId = "repair-donation";
+  const volunteerUserId = "volunteer-1";
+  const centreId = "centre-1";
+  const claimedAt = "2026-12-17T00:00:00.000Z";
+  const inProgressAt = {
+    unconfirmed: "2026-12-18T00:00:00.000Z",
+    "picked-up": "2026-12-20T00:00:00.000Z",
+    delivered: "2026-12-21T00:00:00.000Z",
+    received: "2026-12-22T00:00:00.000Z",
+  }[stage];
+  const task = {
+    taskId,
+    taskType: "DONATION_PICKUP",
+    relatedRecordId: donationId,
+    centreId,
+    volunteerUserId,
+    status: "IN_PROGRESS",
+    statusCreatedAt: `IN_PROGRESS#${taskCreatedAt}#${taskId}`,
+    createdAt: taskCreatedAt,
+    updatedAt: inProgressAt,
+  };
+  const donation = {
+    donationId,
+    donorUserId: "donor-1",
+    preferredCentreId: centreId,
+    pickupTaskId: taskId,
+    quantity: 2,
+    status: "PICKUP_ASSIGNED",
+    statusCreatedAt: `PICKUP_ASSIGNED#${donationCreatedAt}#${donationId}`,
+    createdAt: donationCreatedAt,
+    updatedAt: "2026-12-16T00:00:00.000Z",
+  };
+  const taskHistory = [];
+  const donationHistory = [];
+  const addEvent = (targetType, targetId, eventType, actorUserId, actorRole, createdAt, details = {}) => ({
+    logId: `${targetType.toLowerCase()}-${eventType.toLowerCase()}`,
+    targetType,
+    targetId,
+    eventType,
+    actorUserId,
+    actorRole,
+    createdAt,
+    details,
+  });
+  taskHistory.push(
+    addEvent("TASK", taskId, "TASK_CREATED", "admin-1", "ADMIN", taskCreatedAt, {
+      donationId,
+      centreId,
+    }),
+    addEvent("TASK", taskId, "TASK_CLAIMED", volunteerUserId, "VOLUNTEER", claimedAt, {
+      centreId,
+      taskType: "DONATION_PICKUP",
+    })
+  );
+  donationHistory.push(
+    addEvent("DONATION", donationId, "DONATION_CREATED", "donor-1", "DONOR", donationCreatedAt),
+    addEvent("DONATION", donationId, "DONATION_APPROVED", "admin-1", "ADMIN", "2026-12-16T00:00:00.000Z", {
+      taskId,
+    }),
+    addEvent("DONATION", donationId, "DONATION_PICKUP_ASSIGNED", "admin-1", "ADMIN", "2026-12-16T00:00:00.000Z", {
+      taskId,
+      centreId,
+    })
+  );
+  if (stage !== "unconfirmed") {
+    const pickedUpAt = "2026-12-19T00:00:00.000Z";
+    task.pickedUpAt = pickedUpAt;
+    task.pickedUpByUserId = volunteerUserId;
+    donation.status = "PICKED_UP";
+    donation.statusCreatedAt = `PICKED_UP#${donationCreatedAt}#${donationId}`;
+    donation.updatedAt = pickedUpAt;
+    taskHistory.push(addEvent("TASK", taskId, "TASK_PICKED_UP", volunteerUserId, "VOLUNTEER", pickedUpAt, {
+      donationId,
+    }));
+    donationHistory.push(addEvent("DONATION", donationId, "DONATION_PICKED_UP", volunteerUserId, "VOLUNTEER", pickedUpAt, {
+      taskId,
+    }));
+    taskHistory.push(addEvent(
+      "TASK",
+      taskId,
+      "TASK_IN_PROGRESS",
+      volunteerUserId,
+      "VOLUNTEER",
+      inProgressAt
+    ));
+  } else {
+    taskHistory.push(addEvent(
+      "TASK",
+      taskId,
+      "TASK_IN_PROGRESS",
+      volunteerUserId,
+      "VOLUNTEER",
+      inProgressAt
+    ));
+  }
+  if (stage === "delivered" || stage === "received") {
+    const deliveredAt = "2026-12-20T00:00:00.000Z";
+    task.deliveredAt = deliveredAt;
+    task.deliveredByUserId = volunteerUserId;
+    task.updatedAt = inProgressAt;
+    taskHistory.push(addEvent(
+      "TASK",
+      taskId,
+      "DONATION_DELIVERED_TO_CENTRE",
+      volunteerUserId,
+      "VOLUNTEER",
+      deliveredAt,
+      { donationId, centreId }
+    ));
+    if (stage === "delivered") task.updatedAt = inProgressAt;
+  }
+  if (stage === "received") {
+    const receivedAt = "2026-12-21T00:00:00.000Z";
+    task.receivedAt = receivedAt;
+    task.receivedByUserId = "centre-manager-1";
+    task.completedAt = receivedAt;
+    task.updatedAt = inProgressAt;
+    donation.status = "RECEIVED";
+    donation.statusCreatedAt = `RECEIVED#${donationCreatedAt}#${donationId}`;
+    donation.updatedAt = receivedAt;
+    donation.actualReceivedQty = donation.quantity;
+    taskHistory.push(addEvent(
+      "TASK",
+      taskId,
+      "CENTRE_RECEIPT_CONFIRMED",
+      "centre-manager-1",
+      "CENTRE",
+      receivedAt,
+      { donationId, centreId }
+    ));
+    donationHistory.push(addEvent(
+      "DONATION",
+      donationId,
+      "DONATION_RECEIVED",
+      "centre-manager-1",
+      "CENTRE",
+      receivedAt,
+      { taskId, centreId, actualReceivedQty: donation.actualReceivedQty }
+    ));
+  }
+  if (options.ambiguousPickupHistory) {
+    donationHistory.push(addEvent(
+      "DONATION",
+      donationId,
+      "DONATION_PICKED_UP",
+      volunteerUserId,
+      "VOLUNTEER",
+      "2026-12-19T00:00:00.000Z",
+      { taskId }
+    ));
+  }
+
+  const users = {
+    [volunteerUserId]: {
+      userId: volunteerUserId,
+      accountStatus: "ACTIVE",
+      approvedRole: "VOLUNTEER",
+    },
+    "admin-1": {
+      userId: "admin-1",
+      accountStatus: "ACTIVE",
+      approvedRole: "ADMIN",
+    },
+  };
+  const client = createMockClient((command) => {
+    if (command instanceof GetCommand) {
+      const { taskId: keyTaskId, donationId: keyDonationId, userId } = command.input.Key;
+      if (keyTaskId) return { Item: task };
+      if (keyDonationId) return { Item: donation };
+      if (userId) return { Item: users[userId] || null };
+    }
+    if (command instanceof QueryCommand) {
+      assert.equal(command.input.ConsistentRead, true);
+      const targetKey = command.input.ExpressionAttributeValues[":targetKey"];
+      return {
+        Items: targetKey === `TASK#${taskId}` ? taskHistory : donationHistory,
+      };
+    }
+    if (command instanceof TransactWriteCommand && options.failTransaction) {
+      const error = new Error("Repair snapshot changed");
+      error.name = "TransactionCanceledException";
+      error.CancellationReasons = [{ Code: "ConditionalCheckFailed" }];
+      throw error;
+    }
+    if (command instanceof TransactWriteCommand) return {};
+    throw new Error(`Unexpected command: ${command.constructor.name}`);
+  });
+  const db = createDb(client, {
+    now: () => new Date("2026-12-23T00:00:00.000Z"),
+    id: () => "repair-audit-id",
+  });
+  const expectedTask = { ...task };
+  const expectedDonation = { ...donation };
+  const reviewedActivityLogIds = [...taskHistory, ...donationHistory].map((event) => event.logId);
+  const approval = {
+    taskId,
+    confirmation: `REPAIR ${taskId}`,
+    approvedByUserId: "admin-1",
+    reference: "INC-2026-123",
+    taskType: expectedTask.taskType,
+    taskStatus: expectedTask.status,
+    taskStatusCreatedAt: expectedTask.statusCreatedAt,
+    taskUpdatedAt: expectedTask.updatedAt,
+    volunteerUserId,
+    verifiedCognitoSub: volunteerUserId,
+    donationId,
+    centreId,
+    donationStatus: expectedDonation.status,
+    donationStatusCreatedAt: expectedDonation.statusCreatedAt,
+    donationUpdatedAt: expectedDonation.updatedAt,
+  };
+  return {
+    approval,
+    client,
+    db,
+    donation,
+    expectedDonation,
+    expectedTask,
+    reviewedActivityLogIds,
+    task,
+    taskHistory,
+    donationHistory,
+    input: {
+      taskId,
+      expectedTask,
+      expectedDonation,
+      verifiedCognitoSub: volunteerUserId,
+      reviewedActivityLogIds,
+      approval,
+      actor: { actorUserId: "admin-1", actorRole: "ADMIN" },
+    },
+  };
+}
+
 test("queryPage returns LastEvaluatedKey for the next request", async () => {
   const startKey = { donationId: "donation-1" };
   const client = createMockClient((command) => {
@@ -463,7 +701,6 @@ test("task claim condition and activity log are written in one transaction", asy
 
   const result = await db.tasks.claimTask({
     taskId: task.taskId,
-    volunteerUserId: "volunteer-1",
     actor: { actorUserId: "volunteer-1", actorRole: "VOLUNTEER" },
   });
 
@@ -473,6 +710,7 @@ test("task claim condition and activity log are written in one transaction", asy
   assert.match(items[0].Update.ConditionExpression, /attribute_not_exists\(#volunteerUserId\)/);
   assert.equal(items[0].Update.ExpressionAttributeValues[":statusCreatedAt"], "CLAIMED#2026-12-17T05:00:00.000Z#task-1");
   assert.equal(items[1].Put.Item.eventType, "TASK_CLAIMED");
+  assert.equal(items[0].Update.ExpressionAttributeValues[":volunteerUserId"], "volunteer-1");
   assert.equal(result.volunteerUserId, "volunteer-1");
 });
 
@@ -512,12 +750,10 @@ test("concurrent volunteers cannot claim the same open task", async () => {
   const results = await Promise.allSettled([
     db.tasks.claimTask({
       taskId: task.taskId,
-      volunteerUserId: "volunteer-1",
       actor: { actorUserId: "volunteer-1", actorRole: "VOLUNTEER" },
     }),
     db.tasks.claimTask({
       taskId: task.taskId,
-      volunteerUserId: "volunteer-2",
       actor: { actorUserId: "volunteer-2", actorRole: "VOLUNTEER" },
     }),
   ]);
@@ -694,7 +930,19 @@ test("volunteer pickup confirmation records pickup and notifies the assigned cen
     if (command instanceof GetCommand) {
       return { Item: command.input.Key.taskId ? task : donation };
     }
-    if (command instanceof TransactWriteCommand) return {};
+    if (command instanceof TransactWriteCommand) {
+      const taskUpdate = command.input.TransactItems[0].Update;
+      const donationUpdate = command.input.TransactItems[1].Update;
+      task.status = taskUpdate.ExpressionAttributeValues[":pickedUp"];
+      task.statusCreatedAt = taskUpdate.ExpressionAttributeValues[":taskStatusCreatedAt"];
+      task.pickedUpAt = taskUpdate.ExpressionAttributeValues[":updatedAt"];
+      task.pickedUpByUserId = taskUpdate.ExpressionAttributeValues[":volunteerUserId"];
+      task.updatedAt = taskUpdate.ExpressionAttributeValues[":updatedAt"];
+      donation.status = donationUpdate.ExpressionAttributeValues[":pickedUp"];
+      donation.statusCreatedAt = donationUpdate.ExpressionAttributeValues[":donationStatusCreatedAt"];
+      donation.updatedAt = donationUpdate.ExpressionAttributeValues[":updatedAt"];
+      return {};
+    }
     throw new Error(`Unexpected command: ${command.constructor.name}`);
   });
   const db = createDb(client);
@@ -707,6 +955,11 @@ test("volunteer pickup confirmation records pickup and notifies the assigned cen
   const items = client.calls.find((command) => command instanceof TransactWriteCommand)
     .input.TransactItems;
   assert.equal(items.length, 5);
+  assert.equal(items[0].Update.TableName, "Tasks");
+  assert.equal(items[1].Update.TableName, "Donations");
+  assert.match(items[0].Update.ConditionExpression, /#status = :claimed/);
+  assert.match(items[0].Update.ConditionExpression, /#volunteerUserId = :volunteerUserId/);
+  assert.match(items[1].Update.ConditionExpression, /#status = :pickupAssigned/);
   assert.equal(items[0].Update.ExpressionAttributeValues[":pickedUp"], "PICKED_UP");
   assert.equal(items[0].Update.ExpressionAttributeValues[":volunteerUserId"], "volunteer-1");
   assert.match(items[0].Update.UpdateExpression, /#pickedUpAt = :updatedAt/);
@@ -714,6 +967,11 @@ test("volunteer pickup confirmation records pickup and notifies the assigned cen
   assert.equal(items[1].Update.ExpressionAttributeValues[":donationStatusCreatedAt"], "PICKED_UP#2026-12-16T05:00:00.000Z#donation-1");
   assert.equal(items[4].Put.Item.targetKey, "CENTRE_NOTIFICATION#centre-1");
   assert.equal(items[4].Put.Item.eventType, "DONATION_ON_THE_WAY");
+  await assert.rejects(db.tasks.confirmDonationPickup({
+    taskId: task.taskId,
+    actor: { actorUserId: "volunteer-1", actorRole: "VOLUNTEER" },
+  }), ConflictError);
+  assert.equal(client.calls.filter((command) => command instanceof TransactWriteCommand).length, 1);
 });
 
 test("legacy in-progress pickup can resume without duplicate centre notifications", async () => {
@@ -977,6 +1235,11 @@ test("pickup transitions reject another volunteer and centre confirmation reject
     centreId: "centre-2",
     actor: { actorUserId: "centre-manager", actorRole: "CENTRE" },
   }), NotFoundError);
+  task.status = "IN_PROGRESS";
+  await assert.rejects(db.tasks.confirmDonationPickup({
+    taskId: task.taskId,
+    actor: { actorUserId: "volunteer-1", actorRole: "VOLUNTEER" },
+  }), (error) => error instanceof ConflictError && /must be CLAIMED/.test(error.message));
   assert.equal(client.calls.filter((command) => command instanceof TransactWriteCommand).length, 0);
 });
 
@@ -986,6 +1249,12 @@ test("generic task updates cannot bypass pickup, delivery, or centre receipt tra
   });
   const db = createDb(client);
 
+  await assert.rejects(db.tasks.updateStatus({
+    taskId: "task-1",
+    expectedStatus: "CLAIMED",
+    status: "IN_PROGRESS",
+    actor: { actorUserId: "volunteer-1", actorRole: "VOLUNTEER" },
+  }), ValidationError);
   await assert.rejects(db.tasks.updateStatus({
     taskId: "task-1",
     expectedStatus: "CLAIMED",
@@ -1005,6 +1274,127 @@ test("generic task updates cannot bypass pickup, delivery, or centre receipt tra
     actor: { actorUserId: "volunteer-1", actorRole: "VOLUNTEER" },
   }), ValidationError);
   assert.equal(client.calls.length, 0);
+});
+
+test("audited pickup repair restores CLAIMED only when history proves collection never happened", async () => {
+  const fixture = makePickupRepairFixture();
+
+  const result = await fixture.db.tasks.repairInProgressDonationPickupTask(fixture.input);
+
+  assert.deepEqual(result, {
+    taskId: "repair-task",
+    donationId: "repair-donation",
+    previousStatus: "IN_PROGRESS",
+    repairedStatus: "CLAIMED",
+    volunteerUserId: "volunteer-1",
+    auditLogId: "repair-audit-id",
+  });
+  const transaction = fixture.client.calls.find((command) => command instanceof TransactWriteCommand)
+    .input.TransactItems;
+  assert.equal(transaction.length, 5);
+  const taskUpdate = transaction.find((item) => item.Update?.TableName === "Tasks").Update;
+  assert.equal(taskUpdate.ExpressionAttributeValues[":repairedStatus"], "CLAIMED");
+  assert.equal(
+    taskUpdate.ExpressionAttributeValues[":nextTaskKey"],
+    "CLAIMED#2026-12-16T00:00:00.000Z#repair-task"
+  );
+  assert.match(taskUpdate.ConditionExpression, /#taskSnapshot0 = :taskSnapshot0/);
+  assert.match(taskUpdate.ConditionExpression, /#taskSnapshot8 = :taskSnapshot8/);
+  const donationCheck = transaction.find((item) => item.ConditionCheck?.TableName === "Donations").ConditionCheck;
+  assert.match(donationCheck.ConditionExpression, /#donationSnapshot1 = :donationSnapshot1/);
+  assert.equal(donationCheck.ExpressionAttributeValues[":donationSnapshot1"], "PICKUP_ASSIGNED");
+  assert.equal(transaction.filter((item) => item.Update?.TableName === "Donations").length, 0);
+  const volunteerCheck = transaction.find((item) => (
+    item.ConditionCheck?.TableName === "Users"
+    && item.ConditionCheck.Key.userId === "volunteer-1"
+  )).ConditionCheck;
+  assert.equal(volunteerCheck.ExpressionAttributeValues[":volunteer"], "VOLUNTEER");
+  const audit = transaction.find((item) => item.Put?.TableName === "ActivityLogs").Put.Item;
+  assert.equal(audit.eventType, "TASK_STATUS_RECONCILED");
+  assert.equal(audit.actorUserId, "admin-1");
+  assert.equal(audit.actorRole, "ADMIN");
+  assert.equal(audit.details.approvalReference, "INC-2026-123");
+  assert.deepEqual(audit.details.reviewedActivityLogIds, fixture.reviewedActivityLogIds.sort());
+});
+
+test("audited pickup repair derives the latest proven pickup, delivery, or receipt state", async () => {
+  for (const [stage, expectedStatus] of [
+    ["picked-up", "PICKED_UP"],
+    ["delivered", "AWAITING_CENTRE_CONFIRMATION"],
+    ["received", "COMPLETED"],
+  ]) {
+    const fixture = makePickupRepairFixture(stage);
+    const result = await fixture.db.tasks.repairInProgressDonationPickupTask(fixture.input);
+    assert.equal(result.repairedStatus, expectedStatus, `${stage} evidence should repair to ${expectedStatus}`);
+    const items = fixture.client.calls.find((command) => command instanceof TransactWriteCommand)
+      .input.TransactItems;
+    const taskUpdate = items.find((item) => item.Update?.TableName === "Tasks").Update;
+    assert.equal(taskUpdate.ExpressionAttributeValues[":repairedStatus"], expectedStatus);
+    const audit = items.find((item) => item.Put?.TableName === "ActivityLogs").Put.Item;
+    assert.equal(audit.details.repairedStatus, expectedStatus);
+  }
+});
+
+test("audited pickup repair rejects stale snapshots, identity mismatch, and ambiguous history", async () => {
+  const staleSnapshot = makePickupRepairFixture();
+  staleSnapshot.task.updatedAt = "2026-12-24T00:00:00.000Z";
+  await assert.rejects(
+    staleSnapshot.db.tasks.repairInProgressDonationPickupTask(staleSnapshot.input),
+    ConflictError
+  );
+  assert.equal(staleSnapshot.client.calls.some((command) => command instanceof TransactWriteCommand), false);
+
+  const staleTransaction = makePickupRepairFixture("unconfirmed", { failTransaction: true });
+  await assert.rejects(
+    staleTransaction.db.tasks.repairInProgressDonationPickupTask(staleTransaction.input),
+    ConflictError
+  );
+  assert.equal(staleTransaction.client.calls.filter((command) => command instanceof TransactWriteCommand).length, 1);
+
+  const identityMismatch = makePickupRepairFixture();
+  await assert.rejects(
+    identityMismatch.db.tasks.repairInProgressDonationPickupTask({
+      ...identityMismatch.input,
+      verifiedCognitoSub: "different-cognito-sub",
+    }),
+    ConflictError
+  );
+  assert.equal(identityMismatch.client.calls.some((command) => command instanceof TransactWriteCommand), false);
+
+  const missingAssignment = makePickupRepairFixture();
+  delete missingAssignment.expectedTask.volunteerUserId;
+  await assert.rejects(
+    missingAssignment.db.tasks.repairInProgressDonationPickupTask(missingAssignment.input),
+    ValidationError
+  );
+  assert.equal(missingAssignment.client.calls.some((command) => command instanceof TransactWriteCommand), false);
+
+  const missingApproval = makePickupRepairFixture();
+  missingApproval.input.approval.confirmation = "";
+  await assert.rejects(
+    missingApproval.db.tasks.repairInProgressDonationPickupTask(missingApproval.input),
+    ValidationError
+  );
+  assert.equal(missingApproval.client.calls.some((command) => command instanceof TransactWriteCommand), false);
+
+  const ambiguousHistory = makePickupRepairFixture("unconfirmed", { ambiguousPickupHistory: true });
+  ambiguousHistory.input.reviewedActivityLogIds = [
+    ...ambiguousHistory.taskHistory,
+    ...ambiguousHistory.donationHistory,
+  ].map((event) => event.logId);
+  await assert.rejects(
+    ambiguousHistory.db.tasks.repairInProgressDonationPickupTask(ambiguousHistory.input),
+    ConflictError
+  );
+  assert.equal(ambiguousHistory.client.calls.some((command) => command instanceof TransactWriteCommand), false);
+
+  const unreviewedEvent = makePickupRepairFixture();
+  unreviewedEvent.input.reviewedActivityLogIds.pop();
+  await assert.rejects(
+    unreviewedEvent.db.tasks.repairInProgressDonationPickupTask(unreviewedEvent.input),
+    ConflictError
+  );
+  assert.equal(unreviewedEvent.client.calls.some((command) => command instanceof TransactWriteCommand), false);
 });
 
 test("request approval reserves stock, updates request, creates task and log atomically", async () => {

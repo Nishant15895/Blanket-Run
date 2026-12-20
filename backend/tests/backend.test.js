@@ -637,13 +637,19 @@ test("admin approval creates one pickup task that volunteers claim and complete 
           nextKey: undefined,
         };
       },
-      async claimTask({ taskId, volunteerUserId }) {
+      async claimTask({ taskId, actor }) {
         const task = tasks.find((item) => item.taskId === taskId);
-        if (!task || task.status !== "OPEN" || task.volunteerUserId) {
+        if (
+          !task
+          || task.status !== "OPEN"
+          || task.volunteerUserId
+          || !actor
+          || actor.actorRole !== "VOLUNTEER"
+        ) {
           throw new HttpError(409, "Task is no longer available");
         }
         task.status = "CLAIMED";
-        task.volunteerUserId = volunteerUserId;
+        task.volunteerUserId = actor.actorUserId;
         return { ...task };
       },
       async getTask(taskId) {
@@ -655,9 +661,17 @@ test("admin approval creates one pickup task that volunteers claim and complete 
         task.status = status;
         return { ...task };
       },
-      async confirmDonationPickup({ taskId }) {
+      async confirmDonationPickup({ taskId, actor }) {
         const task = tasks.find((item) => item.taskId === taskId);
+        if (
+          task.status !== "CLAIMED"
+          || task.volunteerUserId !== actor.actorUserId
+          || actor.actorRole !== "VOLUNTEER"
+        ) {
+          throw new HttpError(409, "Only the assigned volunteer can confirm pickup");
+        }
         task.status = "PICKED_UP";
+        task.pickedUpByUserId = actor.actorUserId;
         donations[task.relatedRecordId].status = "PICKED_UP";
         return { task: { ...task }, donation: { ...donations[task.relatedRecordId] } };
       },
@@ -781,6 +795,8 @@ test("admin approval creates one pickup task that volunteers claim and complete 
     "volunteer-token"
   );
   assert.equal(claim.statusCode, 200);
+  assert.equal(JSON.parse(claim.body).data.volunteerUserId, users["volunteer-1"].userId);
+  assert.equal(tasks[0].volunteerUserId, users["volunteer-1"].userId);
   const availableAfterClaim = await request(
     "GET",
     "/volunteer/tasks/available",
@@ -820,6 +836,15 @@ test("admin approval creates one pickup task that volunteers claim and complete 
   );
   assert.equal(completePickup.statusCode, 400);
   assert.equal(tasks[0].status, "CLAIMED");
+  const otherVolunteerPickup = await request(
+    "PATCH",
+    `/volunteer/tasks/${pickupTaskId}/status`,
+    "other-volunteer-token",
+    { status: "PICKED_UP" }
+  );
+  assert.equal(otherVolunteerPickup.statusCode, 404);
+  assert.equal(tasks[0].status, "CLAIMED");
+  assert.equal(donations["donation-1"].status, "PICKUP_ASSIGNED");
   const pickup = await request(
     "PATCH",
     `/volunteer/tasks/${pickupTaskId}/status`,
@@ -827,6 +852,17 @@ test("admin approval creates one pickup task that volunteers claim and complete 
     { status: "PICKED_UP" }
   );
   assert.equal(pickup.statusCode, 200);
+  assert.equal(donations["donation-1"].status, "PICKED_UP");
+  assert.equal(tasks[0].status, "PICKED_UP");
+  assert.equal(tasks[0].pickedUpByUserId, users["volunteer-1"].userId);
+  const duplicatePickup = await request(
+    "PATCH",
+    `/volunteer/tasks/${pickupTaskId}/status`,
+    "volunteer-token",
+    { status: "PICKED_UP" }
+  );
+  assert.equal(duplicatePickup.statusCode, 409);
+  assert.equal(tasks[0].status, "PICKED_UP");
   assert.equal(donations["donation-1"].status, "PICKED_UP");
   const deliveryToCentre = await request(
     "PATCH",

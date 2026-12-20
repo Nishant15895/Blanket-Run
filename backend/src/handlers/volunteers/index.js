@@ -65,7 +65,6 @@ function createVolunteerRoutes({ database }) {
       run: async ({ params, identity }) => ({
         data: await database.tasks.claimTask({
           taskId: params.taskId,
-          volunteerUserId: identity.user.userId,
           actor: actorFrom(identity),
         }),
         message: "Task claimed",

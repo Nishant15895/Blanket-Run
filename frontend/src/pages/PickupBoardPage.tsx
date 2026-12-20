@@ -388,9 +388,19 @@ export default function PickupBoardPage() {
                 </button>
               )}
 
-              {tab === 'assigned' && task.status === 'AWAITING_CENTRE_CONFIRMATION' && (
+              {tab === 'assigned'
+                && task.taskType === 'DONATION_PICKUP'
+                && task.status === 'AWAITING_CENTRE_CONFIRMATION' && (
                 <p className="need-hint">
                   Delivered. Awaiting centre confirmation; no further volunteer action is needed.
+                </p>
+              )}
+
+              {tab === 'assigned'
+                && task.taskType === 'DONATION_PICKUP'
+                && task.status === 'IN_PROGRESS' && (
+                <p className="need-hint">
+                  This pickup has an unexpected status and needs administrator review. No pickup action is available.
                 </p>
               )}
             </article>
