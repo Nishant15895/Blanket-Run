@@ -716,6 +716,32 @@ test("volunteer pickup confirmation records pickup and notifies the assigned cen
   assert.equal(items[4].Put.Item.eventType, "DONATION_ON_THE_WAY");
 });
 
+test("legacy in-progress pickup can resume without duplicate centre notifications", async () => {
+  const task = {
+    taskId: "task-legacy", taskType: "DONATION_PICKUP", relatedRecordId: "donation-1",
+    centreId: "centre-1", volunteerUserId: "volunteer-1", status: "IN_PROGRESS",
+    statusCreatedAt: "IN_PROGRESS#2026-12-16T05:00:00.000Z#task-legacy",
+    createdAt: "2026-12-16T05:00:00.000Z", pickedUpAt: "2026-12-16T06:00:00.000Z",
+  };
+  const donation = {
+    donationId: "donation-1", status: "PICKED_UP",
+    statusCreatedAt: "PICKED_UP#2026-12-16T05:00:00.000Z#donation-1",
+    createdAt: "2026-12-16T05:00:00.000Z",
+  };
+  const client = createMockClient((command) => {
+    if (command instanceof GetCommand) return { Item: command.input.Key.taskId ? task : donation };
+    if (command instanceof TransactWriteCommand) return {};
+    throw new Error(`Unexpected command: ${command.constructor.name}`);
+  });
+  await createDb(client).tasks.confirmDonationPickup({
+    taskId: task.taskId, actor: { actorUserId: "volunteer-1", actorRole: "VOLUNTEER" },
+  });
+  const items = client.calls.find((command) => command instanceof TransactWriteCommand).input.TransactItems;
+  assert.equal(items[0].Update.ExpressionAttributeValues[":expectedStatus"], "IN_PROGRESS");
+  assert.equal(items[1].Update.ExpressionAttributeValues[":pickupAssigned"], "PICKED_UP");
+  assert.equal(items.some((item) => item.Put?.Item?.eventType === "DONATION_ON_THE_WAY"), false);
+});
+
 test("volunteer delivery confirmation moves a picked-up donation to centre confirmation", async () => {
   const task = {
     taskId: "task-1",

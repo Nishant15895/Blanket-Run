@@ -272,11 +272,14 @@ function createTasksRepository(dependencies) {
     if (currentTask.taskType !== "DONATION_PICKUP") {
       throw new ValidationError("This pickup confirmation only supports donation pickup tasks");
     }
-    requireAssignedVolunteer(currentTask, actor, "CLAIMED");
+    if (!["CLAIMED", "IN_PROGRESS"].includes(currentTask.status)) {
+      throw new ConflictError("Pickup task is no longer awaiting pickup confirmation");
+    }
+    requireAssignedVolunteer(currentTask, actor, currentTask.status);
 
     const donation = await getByKey(client, tables.donations, { donationId: currentTask.relatedRecordId });
     if (!donation) throw new NotFoundError("Related donation not found");
-    if (donation.status !== "PICKUP_ASSIGNED") {
+    if (!["PICKUP_ASSIGNED", "PICKED_UP"].includes(donation.status)) {
       throw new ConflictError("Donation is no longer assigned for pickup");
     }
 
@@ -315,8 +318,8 @@ function createTasksRepository(dependencies) {
         Update: {
           TableName: tableName,
           Key: { taskId: currentTask.taskId },
-          UpdateExpression: "SET #status = :pickedUp, #statusCreatedAt = :taskStatusCreatedAt, #pickedUpAt = :updatedAt, #pickedUpByUserId = :volunteerUserId, #updatedAt = :updatedAt",
-          ConditionExpression: "#status = :claimed AND #taskType = :donationPickup AND #volunteerUserId = :volunteerUserId AND #statusCreatedAt = :expectedTaskStatusCreatedAt",
+          UpdateExpression: `SET #status = :pickedUp, #statusCreatedAt = :taskStatusCreatedAt, #pickedUpAt = ${currentTask.pickedUpAt ? "if_not_exists(#pickedUpAt, :updatedAt)" : ":updatedAt"}, #pickedUpByUserId = :volunteerUserId, #updatedAt = :updatedAt`,
+          ConditionExpression: "#status = :expectedStatus AND #taskType = :donationPickup AND #volunteerUserId = :volunteerUserId AND #statusCreatedAt = :expectedTaskStatusCreatedAt",
           ExpressionAttributeNames: {
             "#status": "status",
             "#taskType": "taskType",
@@ -328,7 +331,7 @@ function createTasksRepository(dependencies) {
           },
           ExpressionAttributeValues: {
             ":pickedUp": "PICKED_UP",
-            ":claimed": "CLAIMED",
+            ":expectedStatus": currentTask.status,
             ":donationPickup": "DONATION_PICKUP",
             ":volunteerUserId": actor.actorUserId,
             ":taskStatusCreatedAt": compositeStatusKey("PICKED_UP", currentTask.createdAt, currentTask.taskId),
@@ -350,7 +353,7 @@ function createTasksRepository(dependencies) {
           },
           ExpressionAttributeValues: {
             ":pickedUp": "PICKED_UP",
-            ":pickupAssigned": "PICKUP_ASSIGNED",
+            ":pickupAssigned": donation.status,
             ":donationStatusCreatedAt": compositeStatusKey("PICKED_UP", donation.createdAt, donation.donationId),
             ":expectedDonationStatusCreatedAt": donation.statusCreatedAt,
             ":updatedAt": updatedAt,
@@ -358,8 +361,10 @@ function createTasksRepository(dependencies) {
         },
       },
       activityPut(tables.activityLogs, taskActivity),
-      activityPut(tables.activityLogs, donationActivity),
-      activityPut(tables.activityLogs, centreNotification),
+      ...(donation.status === "PICKUP_ASSIGNED" ? [
+        activityPut(tables.activityLogs, donationActivity),
+        activityPut(tables.activityLogs, centreNotification),
+      ] : []),
     ], "Task or donation changed before pickup confirmation");
 
     return {
