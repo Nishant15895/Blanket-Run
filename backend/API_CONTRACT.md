@@ -43,6 +43,7 @@ On AWS Lambda, session cookies are emitted with `SameSite=None; Secure; HttpOnly
 | `GET /needs` | DONOR only | Open centre requests from every active centre that still need items: `needId`, `centreId`, `centreName`, `centreAddress`, `itemCategory`, `requestedQty`, `pledgedQty`, `remainingQty`, `description`. |
 | `GET /donations` | DONOR | List only the caller's donations. |
 | `GET /donations/{donationId}` | DONOR | Get a donation only if owned by the caller. |
+| `GET /donations/{donationId}/photos` | DONOR owner, ADMIN, assigned active CENTRE manager (approved/pickup/received status) | Read the full donation record and return `{ photos: [{ url }], expiresIn: 300 }` using private S3 presigned GET links. URLs are not persisted; the response is not cacheable. Returns 404 for inaccessible or missing donations. |
 | `PATCH /donations/{donationId}/cancel` | DONOR | Cancel an eligible PENDING or APPROVED donation. |
 
 ### Admin

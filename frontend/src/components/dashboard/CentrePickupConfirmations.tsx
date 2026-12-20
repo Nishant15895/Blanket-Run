@@ -1,3 +1,4 @@
+import { DonationPhotos } from '../common/DonationPhotos'
 import { useEffect, useState } from 'react'
 import { Bell, BellOff, Check, CheckCheck, CheckCircle2, ClipboardList, MapPin, RefreshCw, TriangleAlert, X } from 'lucide-react'
 import { useToast } from '../../context/toast'
@@ -298,6 +299,7 @@ export default function CentrePickupConfirmations() {
                   </p>
                   {donation?.condition && <p><strong>Condition:</strong> {donation.condition}</p>}
                   {donation?.description && <p>{donation.description}</p>}
+                  {donation && <DonationPhotos donationId={donation.donationId} photoCount={donation.photoCount ?? 0} />}
 
                   {task.discrepancy && (
                     <div className="banner banner-warning" role="status">
@@ -386,6 +388,7 @@ export default function CentrePickupConfirmations() {
                   <small>
                     Confirmed {task.receivedAt ? new Date(task.receivedAt).toLocaleString() : '—'}
                   </small>
+                  {donation && <DonationPhotos donationId={donation.donationId} photoCount={donation.photoCount ?? 0} />}
                 </div>
                 <span className="status-badge status-completed">Completed</span>
               </article>

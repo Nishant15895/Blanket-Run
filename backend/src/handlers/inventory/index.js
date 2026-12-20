@@ -121,6 +121,7 @@ function createInventoryRoutes({ database, emailService }) {
               status: donation.status,
               createdAt: donation.createdAt,
               actualReceivedQty: donation.actualReceivedQty,
+              photoCount: Array.isArray(donation.photoUrls) ? donation.photoUrls.length : 0,
             },
             volunteer: volunteer && {
               userId: volunteer.userId,

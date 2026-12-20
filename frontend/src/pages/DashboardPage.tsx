@@ -2,6 +2,7 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react'
 import { CheckCircle2, HandHeart, MapPin, RefreshCw } from 'lucide-react'
 import { apiRequest } from '../services/api'
+import { DonationPhotos } from '../components/common/DonationPhotos'
 import {
   centreNeedAddressText,
   centreNeedCategoryLabel,
@@ -24,6 +25,7 @@ type Donation = {
   quantity: number
   condition: string
   description?: string
+  photoUrls?: string[]
   pickupAddress: string | {
     line1?: string
     city?: string
@@ -912,6 +914,8 @@ export default function DashboardPage() {
                 <p className="donor-muted">
                   Pickup address: {addressText(donation.pickupAddress)}
                 </p>
+
+                <DonationPhotos donationId={donation.donationId} photoCount={donation.photoUrls?.length} />
 
                 {['PENDING', 'APPROVED'].includes(donation.status) && (
                   <div className="donor-actions">

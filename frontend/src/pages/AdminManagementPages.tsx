@@ -1,3 +1,4 @@
+import { DonationPhotos } from '../components/common/DonationPhotos'
 import { Fragment, useEffect, useMemo, useState } from 'react'
 import { Search, UserCheck } from 'lucide-react'
 import { useToast } from '../context/toast'
@@ -310,6 +311,7 @@ export function DonationManagementPage() {
                         {donation.description && (
                           <span className="donation-cell-details">{donation.description}</span>
                         )}
+                        <DonationPhotos donationId={donation.donationId} photoCount={donation.photoUrls?.length} />
                       </td>
                       <td>{donation.quantity}</td>
                       <td>{donation.condition || '—'}</td>

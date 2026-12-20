@@ -263,6 +263,7 @@ export type AdminDonationStatus =
   | 'CANCELLED'
 
 export interface AdminDonation {
+  photoUrls?: string[]
   donationId: string
   donorUserId: string
   itemCategory: string
@@ -324,6 +325,7 @@ export interface CentrePickupQueueItem {
     status: AdminDonationStatus
     createdAt: string
     actualReceivedQty?: number
+    photoCount?: number
   } | null
   volunteer: {
     userId: string
