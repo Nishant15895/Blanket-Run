@@ -763,3 +763,92 @@ export async function updateAdminShelterRequestStatus(
 
   return result.data
 }
+
+// ---------------------------------------------------------------------------
+// Centre needs: requests a collection centre publishes for donors, one per goods type.
+
+export type CentreNeedCategory = 'BLANKET' | 'JACKET' | 'SWEATER' | 'OTHER_WINTER_ESSENTIALS'
+
+export interface CentreNeedAddress {
+  line1?: string
+  line2?: string
+  city?: string
+  region?: string
+  postalCode?: string
+  country?: string
+}
+
+export interface CentreNeed {
+  needId: string
+  centreId: string
+  centreName?: string
+  centreAddress?: string | CentreNeedAddress
+  itemCategory: CentreNeedCategory
+  requestedQty: number
+  pledgedQty: number
+  remainingQty: number
+  description?: string
+  status: 'OPEN' | 'CLOSED'
+  createdAt: string
+  updatedAt: string
+  closedAt?: string
+}
+
+export interface CentreNeedInput {
+  itemCategory: CentreNeedCategory
+  requestedQty: number
+  description?: string
+}
+
+function needItems(result: ApiResponse<{ items?: CentreNeed[] }>, fallback: string): CentreNeed[] {
+  if (!result.data || !Array.isArray(result.data.items)) {
+    throw new Error(result.message || fallback)
+  }
+  return result.data.items
+}
+
+/** Centre: send one request per goods type in a single call. */
+export async function createCentreNeeds(items: CentreNeedInput[]): Promise<CentreNeed[]> {
+  const result = await apiRequest<ApiResponse<{ items?: CentreNeed[] }>>('/centre/needs', {
+    method: 'POST',
+    body: JSON.stringify({ items }),
+  })
+  return needItems(result, 'The requests were not returned.')
+}
+
+/** Centre: its own requests, open and closed. */
+export async function listMyCentreNeeds(): Promise<CentreNeed[]> {
+  const result = await apiRequest<ApiResponse<{ items?: CentreNeed[] }>>('/centre/needs')
+  return needItems(result, 'The centre request list was invalid.')
+}
+
+export async function closeCentreNeed(needId: string): Promise<void> {
+  await apiRequest<ApiResponse<unknown>>(`/centre/needs/${encodeURIComponent(needId)}/close`, {
+    method: 'PATCH',
+    body: JSON.stringify({}),
+  })
+}
+
+/** Donor: open requests from every active centre. */
+export async function listOpenCentreNeeds(): Promise<CentreNeed[]> {
+  const result = await apiRequest<ApiResponse<{ items?: CentreNeed[] }>>('/needs')
+  return needItems(result, 'The centre request list was invalid.')
+}
+
+export function centreNeedCategoryLabel(category: string): string {
+  const labels: Record<string, string> = {
+    BLANKET: 'Blankets',
+    JACKET: 'Jackets',
+    SWEATER: 'Sweaters',
+    OTHER_WINTER_ESSENTIALS: 'Other winter essentials',
+  }
+  return labels[category] ?? category.replaceAll('_', ' ').toLowerCase()
+}
+
+export function centreNeedAddressText(address: CentreNeed['centreAddress']): string {
+  if (!address) return ''
+  if (typeof address === 'string') return address
+  return [address.line1, address.line2, address.city, address.region, address.postalCode, address.country]
+    .filter(Boolean)
+    .join(', ')
+}

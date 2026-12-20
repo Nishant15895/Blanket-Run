@@ -7,6 +7,7 @@ const { createEmailService } = require("../services/email");
 const { createUploadService } = require("../services/s3Uploads");
 const { createAdminRoutes } = require("./admin");
 const { createAuthRoutes } = require("./auth");
+const { createCentreNeedRoutes } = require("./centreNeeds");
 const { createDonationRoutes } = require("./donations");
 const { createInventoryRoutes } = require("./inventory");
 const { createRequestRoutes } = require("./requests");
@@ -105,6 +106,7 @@ function createHandler(options = {}) {
     ...createAdminRoutes(routeContext),
     ...createDonationRoutes(routeContext),
     ...createInventoryRoutes(routeContext),
+    ...createCentreNeedRoutes(routeContext),
     ...createRequestRoutes(routeContext),
     ...createVolunteerRoutes(routeContext),
   ];

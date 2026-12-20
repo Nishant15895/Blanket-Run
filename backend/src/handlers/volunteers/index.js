@@ -6,6 +6,66 @@ const { encodeCursor, readPage } = require("../../utils/http");
 const { pageResult } = require("../donations");
 
 function createVolunteerRoutes({ database }) {
+  // Volunteers see only what they need to do the job: the goods, where to collect them and
+  // where to drop them off. Internal record ids and donor/centre account data are not sent.
+  async function toVolunteerViews(tasks) {
+    const centres = new Map();
+    const centreFor = (centreId) => {
+      if (!centreId) return Promise.resolve(null);
+      if (!centres.has(centreId)) centres.set(centreId, database.centres.getCentre(centreId));
+      return centres.get(centreId);
+    };
+    return Promise.all(tasks.map(async (task) => {
+      const locations = task.locations && typeof task.locations === "object" ? task.locations : {};
+      const centre = await centreFor(task.centreId);
+      const goods = { quantity: task.quantity };
+      let pickupAddress = locations.pickup;
+      let dropoffAddress = locations.dropoff;
+      let pickupName;
+      let dropoffName;
+
+      if (task.taskType === "DONATION_PICKUP") {
+        const donation = task.relatedRecordId ? await database.donations.getDonation(task.relatedRecordId) : null;
+        if (donation) {
+          goods.itemCategory = donation.itemCategory;
+          goods.quantity = donation.quantity;
+          if (donation.condition) goods.condition = donation.condition;
+          if (donation.description) goods.description = donation.description;
+          pickupAddress = pickupAddress || donation.pickupAddress;
+        }
+        if (centre && centre.address) dropoffAddress = centre.address;
+        dropoffName = centre ? centre.name : undefined;
+      } else if (task.taskType === "DONATION_DELIVERY") {
+        const request = task.relatedRecordId ? await database.requests.getRequest(task.relatedRecordId) : null;
+        if (request) {
+          goods.itemCategory = request.itemCategory;
+          dropoffAddress = dropoffAddress || request.deliveryAddress;
+          dropoffName = request.shelterName;
+        }
+        if (centre && centre.address) pickupAddress = pickupAddress || centre.address;
+        pickupName = centre ? centre.name : undefined;
+      }
+
+      const view = {
+        taskId: task.taskId,
+        taskType: task.taskType,
+        status: task.status,
+        quantity: goods.quantity,
+        goods,
+        pickupAddress: pickupAddress || null,
+        dropoffAddress: dropoffAddress || null,
+        createdAt: task.createdAt,
+        updatedAt: task.updatedAt,
+      };
+      if (pickupName) view.pickupName = pickupName;
+      if (dropoffName) view.dropoffName = dropoffName;
+      for (const field of ["claimedAt", "pickedUpAt", "deliveredAt", "receivedAt"]) {
+        if (task[field]) view[field] = task[field];
+      }
+      return view;
+    }));
+  }
+
   async function listForStatuses(identity, event, statuses) {
     const page = readPage(event);
     const cursor = page.nextKey || {};
@@ -30,33 +90,36 @@ function createVolunteerRoutes({ database }) {
       method: "GET",
       pattern: "/volunteer/tasks/available",
       roles: ["VOLUNTEER"],
-      run: async ({ event }) => ({
-        data: pageResult(await database.tasks.listDetailedByStatus({
+      run: async ({ event }) => {
+        const page = await database.tasks.listDetailedByStatus({
           status: "OPEN",
           ...readPage(event),
-        })),
-      }),
+        });
+        return { data: pageResult({ ...page, items: await toVolunteerViews(page.items) }) };
+      },
     },
     {
       method: "GET",
       pattern: "/volunteer/tasks/assigned",
       roles: ["VOLUNTEER"],
-      run: async ({ event, identity }) => ({
-        data: await listForStatuses(identity, event, [
+      run: async ({ event, identity }) => {
+        const page = await listForStatuses(identity, event, [
           "CLAIMED",
           "IN_PROGRESS",
           "PICKED_UP",
           "AWAITING_CENTRE_CONFIRMATION",
-        ]),
-      }),
+        ]);
+        return { data: { ...page, items: await toVolunteerViews(page.items) } };
+      },
     },
     {
       method: "GET",
       pattern: "/volunteer/tasks/history",
       roles: ["VOLUNTEER"],
-      run: async ({ event, identity }) => ({
-        data: await listForStatuses(identity, event, ["COMPLETED"]),
-      }),
+      run: async ({ event, identity }) => {
+        const page = await listForStatuses(identity, event, ["COMPLETED"]);
+        return { data: { ...page, items: await toVolunteerViews(page.items) } };
+      },
     },
     {
       method: "POST",
