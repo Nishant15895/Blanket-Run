@@ -13,7 +13,9 @@ export default function AppShell({ children }: { children: ReactNode }) {
   const { signOut } = useAuth()
   const { path } = useLocation()
   const [menuOpen, setMenuOpen] = useState(false)
-  const pages = pagesFor(user.role)
+  const pages = pagesFor(user.role).filter(
+    (page) => !(user.role === 'CENTRE' && page.path === '/board')
+  )
 
   function go(to: string) {
     setMenuOpen(false)
