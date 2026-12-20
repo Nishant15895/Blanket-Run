@@ -8,6 +8,7 @@
 
 <p align="center">
   <a href="https://blanket-run-imwgqe.amplifyapp.com">Live website</a> ·
+  <a href="https://youtu.be/qS6DV59u9eY">Demo video</a> ·
   <a href="backend/API_CONTRACT.md">API reference</a> ·
   <a href="backend/DATABASE_SCHEMA_PROPOSAL.md">Data design</a>
 </p>
@@ -164,6 +165,6 @@ npm run build
 
 ## Demo and submission
 
-Watch the demo using the YouTube link supplied in the hackathon submission. Start with the donor journey, follow the volunteer handoff and finish with the centre view and AWS architecture. Any workflow still awaiting live verification should be identified as such in the recording.
+Watch the [Blanket Run demo on YouTube](https://youtu.be/qS6DV59u9eY) to see the donor journey, volunteer handoff, centre view and AWS architecture.
 
 Built by Nishanth, Akash, Rakshith and Garima for Winter Hacks. AI assistance was used during development, including Codex. Third-party dependencies retain their respective licences.
