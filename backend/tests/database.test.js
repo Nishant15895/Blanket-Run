@@ -1667,3 +1667,23 @@ test("donation input uses canonical categories and conditions and requires an ac
   }, { actorUserId: "donor-1", actorRole: "DONOR" }), ValidationError);
   assert.equal(inactiveClient.calls.length, 1);
 });
+
+test("centre notification state is stored on the centre with an atomic ADD and validated", async () => {
+  const client = createMockClient(() => ({}));
+  const db = createDb(client);
+
+  await db.centres.updateNotificationState({ centreId: "centre-1", logIds: ["log-1", "log-1", "log-2"], state: "READ" });
+  const update = client.calls[0].input;
+  assert.equal(update.TableName, "Centres");
+  assert.deepEqual(update.Key, { centreId: "centre-1" });
+  assert.equal(update.UpdateExpression, "ADD #ids :ids");
+  assert.equal(update.ExpressionAttributeNames["#ids"], "notificationReadIds");
+  assert.deepEqual([...update.ExpressionAttributeValues[":ids"]], ["log-1", "log-2"]);
+
+  await db.centres.updateNotificationState({ centreId: "centre-1", logIds: ["log-1"], state: "DISMISSED" });
+  assert.equal(client.calls[1].input.ExpressionAttributeNames["#ids"], "notificationDismissedIds");
+
+  await assert.rejects(db.centres.updateNotificationState({ centreId: "centre-1", logIds: [], state: "READ" }), ValidationError);
+  await assert.rejects(db.centres.updateNotificationState({ centreId: "centre-1", logIds: ["log-1"], state: "DELETED" }), ValidationError);
+  assert.equal(client.calls.length, 2);
+});

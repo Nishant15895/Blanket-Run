@@ -10,11 +10,19 @@ const {
   requireEnum,
   requireString,
   sendTransactionOrConflict,
+  UpdateCommand,
   validateAddress,
 } = require("./shared");
 const { ConflictError, NotFoundError, ValidationError } = require("./errors");
 
 const CENTRE_STATUSES = Object.freeze(["ACTIVE", "INACTIVE"]);
+// Read/dismissed state for centre notifications lives on the centre record, so the
+// notification entries themselves (append-only activity logs) are never modified.
+const NOTIFICATION_STATE_ATTRIBUTES = Object.freeze({
+  READ: "notificationReadIds",
+  DISMISSED: "notificationDismissedIds",
+});
+const MAX_NOTIFICATION_IDS_PER_UPDATE = 50;
 const CENTRE_UPDATE_FIELDS = Object.freeze([
   "name",
   "status",
@@ -277,6 +285,29 @@ function createCentresRepository(dependencies) {
     return getCentre(current.centreId);
   }
 
+  async function updateNotificationState({ centreId, logIds, state }) {
+    const attribute = NOTIFICATION_STATE_ATTRIBUTES[state];
+    if (!attribute) throw new ValidationError("state must be READ or DISMISSED");
+    if (!Array.isArray(logIds) || logIds.length === 0 || logIds.length > MAX_NOTIFICATION_IDS_PER_UPDATE) {
+      throw new ValidationError(`logIds must be a list of 1 to ${MAX_NOTIFICATION_IDS_PER_UPDATE} notification ids`);
+    }
+    const ids = new Set(logIds.map((logId) => requireString(logId, "logId", { maxLength: 100 })));
+    try {
+      await client.send(new UpdateCommand({
+        TableName: tableName,
+        Key: { centreId: requireString(centreId, "centreId") },
+        UpdateExpression: "ADD #ids :ids",
+        ConditionExpression: "attribute_exists(centreId)",
+        ExpressionAttributeNames: { "#ids": attribute },
+        ExpressionAttributeValues: { ":ids": ids },
+      }));
+    } catch (error) {
+      if (error && error.name === "ConditionalCheckFailedException") throw new NotFoundError("Centre not found");
+      throw error;
+    }
+    return { logIds: [...ids], state };
+  }
+
   return {
     createCentre,
     createCentreProfile,
@@ -284,6 +315,7 @@ function createCentresRepository(dependencies) {
     getCentreProfile,
     listCentres,
     updateCentre,
+    updateNotificationState,
   };
 }
 

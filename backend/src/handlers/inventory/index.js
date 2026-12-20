@@ -20,6 +20,11 @@ async function getActiveCentre(database, identity) {
   return centre;
 }
 
+function idSet(value) {
+  if (value instanceof Set) return value;
+  return new Set(Array.isArray(value) ? value : []);
+}
+
 function createInventoryRoutes({ database, emailService }) {
   async function notifyReceiptConfirmed({ donation, task }) {
     if (!donation) return;
@@ -133,11 +138,57 @@ function createInventoryRoutes({ database, emailService }) {
       roles: ["CENTRE"],
       run: async ({ event, identity }) => {
         const centre = await getActiveCentre(database, identity);
-        return {
-          data: pageResult(await database.activityLogs.listByTarget({
+        const readIds = idSet(centre.notificationReadIds);
+        const dismissedIds = idSet(centre.notificationDismissedIds);
+        const page = readPage(event);
+        const limit = page.limit || 20;
+        const items = [];
+        let nextKey = page.nextKey;
+        // Dismissed entries are skipped, so keep reading (a few pages at most) to fill the page.
+        for (let pagesRead = 0; pagesRead < 5 && items.length < limit; pagesRead += 1) {
+          const result = await database.activityLogs.listByTarget({
             targetKey: `CENTRE_NOTIFICATION#${centre.centreId}`,
-            ...readPage(event),
-          })),
+            limit,
+            nextKey,
+          });
+          for (const item of result.items) {
+            if (!dismissedIds.has(item.logId)) items.push({ ...item, read: readIds.has(item.logId) });
+          }
+          nextKey = result.nextKey;
+          if (!nextKey) break;
+        }
+        return { data: pageResult({ items, nextKey }) };
+      },
+    },
+    {
+      method: "POST",
+      pattern: "/centre/notifications/read",
+      roles: ["CENTRE"],
+      run: async ({ body, identity }) => {
+        const centre = await getActiveCentre(database, identity);
+        return {
+          data: await database.centres.updateNotificationState({
+            centreId: centre.centreId,
+            logIds: body.logIds,
+            state: "READ",
+          }),
+          message: "Notifications marked as read",
+        };
+      },
+    },
+    {
+      method: "POST",
+      pattern: "/centre/notifications/dismiss",
+      roles: ["CENTRE"],
+      run: async ({ body, identity }) => {
+        const centre = await getActiveCentre(database, identity);
+        return {
+          data: await database.centres.updateNotificationState({
+            centreId: centre.centreId,
+            logIds: body.logIds,
+            state: "DISMISSED",
+          }),
+          message: "Notifications dismissed",
         };
       },
     },
