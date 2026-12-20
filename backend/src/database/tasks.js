@@ -1,5 +1,6 @@
 "use strict";
 
+const { QueryCommand } = require("@aws-sdk/lib-dynamodb");
 const {
   activityPut,
   compositeStatusKey,
@@ -40,6 +41,486 @@ function createTasksRepository(dependencies) {
 
   async function getTask(taskId) {
     return getByKey(client, tableName, { taskId: requireString(taskId, "taskId") });
+  }
+
+  async function getCompleteActivityHistory(targetType, targetId) {
+    const items = [];
+    let nextKey;
+    do {
+      const remaining = 100 - items.length;
+      if (remaining <= 0) {
+        throw new ConflictError("Activity history exceeds the safe repair review limit");
+      }
+      const result = await client.send(new QueryCommand({
+        TableName: tables.activityLogs,
+        KeyConditionExpression: "#targetKey = :targetKey",
+        ExpressionAttributeNames: { "#targetKey": "targetKey" },
+        ExpressionAttributeValues: { ":targetKey": `${targetType}#${targetId}` },
+        ConsistentRead: true,
+        Limit: remaining,
+        ...(nextKey ? { ExclusiveStartKey: nextKey } : {}),
+      }));
+      items.push(...(result.Items || []));
+      nextKey = result.LastEvaluatedKey;
+    } while (nextKey);
+    return items;
+  }
+
+  function snapshotCondition(snapshot, fields, prefix) {
+    const names = {};
+    const values = {};
+    const conditions = fields.map((field, index) => {
+      const name = `#${prefix}${index}`;
+      names[name] = field;
+      if (!Object.prototype.hasOwnProperty.call(snapshot, field)) {
+        return `attribute_not_exists(${name})`;
+      }
+      const value = `:${prefix}${index}`;
+      values[value] = snapshot[field];
+      return `${name} = ${value}`;
+    });
+    return {
+      ConditionExpression: conditions.join(" AND "),
+      ExpressionAttributeNames: names,
+      ExpressionAttributeValues: values,
+    };
+  }
+
+  async function repairInProgressDonationPickupTask({
+    taskId,
+    expectedTask,
+    expectedDonation,
+    verifiedCognitoSub,
+    reviewedActivityLogIds,
+    approval,
+    actor,
+  }) {
+    const idValue = requireString(taskId, "taskId");
+    if (!actor || actor.actorRole !== "ADMIN") {
+      throw new ValidationError("Only an authenticated administrator can repair a pickup task");
+    }
+    const actorUserId = requireString(actor.actorUserId, "actor.actorUserId");
+    const approvalReference = requireString(approval && approval.reference, "approval.reference", {
+      maxLength: 160,
+    });
+    if (
+      !approval
+      || approval.confirmation !== `REPAIR ${idValue}`
+      || approval.taskId !== idValue
+      || approval.approvedByUserId !== actorUserId
+      || approval.taskType !== "DONATION_PICKUP"
+      || approval.taskStatus !== "IN_PROGRESS"
+    ) {
+      throw new ValidationError("Explicit administrator approval for this exact task is required");
+    }
+    if (!expectedTask || !expectedDonation || !Array.isArray(reviewedActivityLogIds)) {
+      throw new ValidationError("Verified task, donation, and reviewed activity snapshots are required");
+    }
+
+    const expectedVolunteerUserId = requireString(expectedTask.volunteerUserId, "expectedTask.volunteerUserId");
+    if (requireString(verifiedCognitoSub, "verifiedCognitoSub") !== expectedVolunteerUserId) {
+      throw new ConflictError("Verified Cognito identity does not match the assigned database user");
+    }
+    for (const [field, value] of [
+      ["taskId", idValue],
+      ["taskType", "DONATION_PICKUP"],
+      ["status", "IN_PROGRESS"],
+    ]) {
+      if (expectedTask[field] !== value) {
+        throw new ConflictError(`Expected task snapshot has an unexpected ${field}`);
+      }
+    }
+    for (const field of ["statusCreatedAt", "createdAt", "updatedAt", "relatedRecordId", "centreId"]) {
+      requireString(expectedTask[field], `expectedTask.${field}`);
+    }
+    for (const field of ["donationId", "status", "statusCreatedAt", "createdAt", "updatedAt", "preferredCentreId"]) {
+      requireString(expectedDonation[field], `expectedDonation.${field}`);
+    }
+    if (
+      !Number.isFinite(Date.parse(expectedTask.createdAt))
+      || !Number.isFinite(Date.parse(expectedTask.updatedAt))
+      || expectedTask.statusCreatedAt !== compositeStatusKey("IN_PROGRESS", expectedTask.createdAt, idValue)
+      || !Number.isFinite(Date.parse(expectedDonation.createdAt))
+      || !Number.isFinite(Date.parse(expectedDonation.updatedAt))
+      || expectedDonation.statusCreatedAt !== compositeStatusKey(
+        expectedDonation.status,
+        expectedDonation.createdAt,
+        expectedDonation.donationId
+      )
+    ) {
+      throw new ConflictError("Task or donation status key does not match its stored status and creation time");
+    }
+    if (!["PICKUP_ASSIGNED", "PICKED_UP", "RECEIVED"].includes(expectedDonation.status)) {
+      throw new ConflictError("Donation status is not a reconcilable pickup status");
+    }
+    if (
+      expectedDonation.donationId !== expectedTask.relatedRecordId
+      || expectedDonation.preferredCentreId !== expectedTask.centreId
+      || (
+        expectedDonation.pickupTaskId !== undefined
+        && expectedDonation.pickupTaskId !== expectedTask.taskId
+      )
+    ) {
+      throw new ConflictError("Task and donation snapshots do not identify the same centre pickup");
+    }
+    if (
+      approval.taskStatusCreatedAt !== expectedTask.statusCreatedAt
+      || approval.taskUpdatedAt !== expectedTask.updatedAt
+      || approval.volunteerUserId !== expectedVolunteerUserId
+      || approval.verifiedCognitoSub !== verifiedCognitoSub
+      || approval.donationId !== expectedDonation.donationId
+      || approval.centreId !== expectedTask.centreId
+      || approval.donationStatus !== expectedDonation.status
+      || approval.donationStatusCreatedAt !== expectedDonation.statusCreatedAt
+      || approval.donationUpdatedAt !== expectedDonation.updatedAt
+    ) {
+      throw new ValidationError("Administrator approval must match the reviewed task and donation snapshots");
+    }
+
+    const [task, donation, volunteer, administrator] = await Promise.all([
+      getTask(idValue),
+      getByKey(client, tables.donations, { donationId: expectedDonation.donationId }),
+      getByKey(client, tables.users, { userId: expectedVolunteerUserId }),
+      getByKey(client, tables.users, { userId: actorUserId }),
+    ]);
+    if (!task || !donation) throw new NotFoundError("Pickup task or related donation not found");
+    if (!volunteer || volunteer.userId !== expectedVolunteerUserId) {
+      throw new ConflictError("Assigned volunteer database user could not be verified");
+    }
+    if (volunteer.accountStatus !== "ACTIVE" || volunteer.approvedRole !== "VOLUNTEER") {
+      throw new ConflictError("Assigned volunteer is not an active approved volunteer");
+    }
+    if (!administrator || administrator.accountStatus !== "ACTIVE" || administrator.approvedRole !== "ADMIN") {
+      throw new ConflictError("Repairing administrator is not an active approved administrator");
+    }
+
+    const taskSnapshotFields = [
+      "taskId",
+      "taskType",
+      "relatedRecordId",
+      "centreId",
+      "status",
+      "statusCreatedAt",
+      "createdAt",
+      "updatedAt",
+      "volunteerUserId",
+      "pickedUpAt",
+      "pickedUpByUserId",
+      "deliveredAt",
+      "deliveredByUserId",
+      "receivedAt",
+      "receivedByUserId",
+      "completedAt",
+    ];
+    const donationSnapshotFields = [
+      "donationId",
+      "status",
+      "statusCreatedAt",
+      "createdAt",
+      "updatedAt",
+      "preferredCentreId",
+      "pickupTaskId",
+      "actualReceivedQty",
+    ];
+    for (const [record, snapshot, fields, label] of [
+      [task, expectedTask, taskSnapshotFields, "task"],
+      [donation, expectedDonation, donationSnapshotFields, "donation"],
+    ]) {
+      for (const field of fields) {
+        const expectedHasField = Object.prototype.hasOwnProperty.call(snapshot, field);
+        const actualHasField = Object.prototype.hasOwnProperty.call(record, field);
+        if (
+          expectedHasField !== actualHasField
+          || (expectedHasField && snapshot[field] !== record[field])
+        ) {
+          throw new ConflictError(`The ${label} changed after its repair snapshot was reviewed`);
+        }
+      }
+    }
+    if (task.status !== "IN_PROGRESS" || task.taskType !== "DONATION_PICKUP") {
+      throw new ConflictError("Only an inconsistent IN_PROGRESS donation pickup can be repaired");
+    }
+    if (task.discrepancy !== undefined) {
+      throw new ConflictError("Pickup with a receipt discrepancy requires manual reconciliation");
+    }
+
+    const [taskHistory, donationHistory] = await Promise.all([
+      getCompleteActivityHistory("TASK", task.taskId),
+      getCompleteActivityHistory("DONATION", donation.donationId),
+    ]);
+    const history = [...taskHistory, ...donationHistory];
+    if (
+      history.some((event) => (
+        typeof event.logId !== "string"
+        || !event.logId
+        || !["TASK", "DONATION"].includes(event.targetType)
+        || event.targetId !== (event.targetType === "TASK" ? task.taskId : donation.donationId)
+      ))
+    ) {
+      throw new ConflictError("Pickup activity history contains incomplete or mismatched records");
+    }
+    const actualLogIds = history.map((event) => event.logId).sort();
+    const reviewedLogIds = reviewedActivityLogIds
+      .map((logId) => requireString(logId, "reviewedActivityLogIds[]"))
+      .sort();
+    if (
+      new Set(reviewedLogIds).size !== reviewedLogIds.length
+      || actualLogIds.length !== reviewedLogIds.length
+      || actualLogIds.some((logId, index) => logId !== reviewedLogIds[index])
+    ) {
+      throw new ConflictError("Activity history changed or was not completely reviewed");
+    }
+
+    const taskEvents = taskHistory.map((event) => event.eventType);
+    const donationEvents = donationHistory.map((event) => event.eventType);
+    const allowedTaskEvents = new Set([
+      "TASK_CREATED",
+      "TASK_CLAIMED",
+      "TASK_IN_PROGRESS",
+      "TASK_PICKED_UP",
+      "DONATION_DELIVERED_TO_CENTRE",
+      "CENTRE_RECEIPT_CONFIRMED",
+    ]);
+    const allowedDonationEvents = new Set([
+      "DONATION_CREATED",
+      "DONATION_APPROVED",
+      "DONATION_PICKUP_ASSIGNED",
+      "DONATION_PICKED_UP",
+      "DONATION_RECEIVED",
+    ]);
+    if (
+      taskEvents.some((eventType) => !allowedTaskEvents.has(eventType))
+      || donationEvents.some((eventType) => !allowedDonationEvents.has(eventType))
+    ) {
+      throw new ConflictError("Pickup history contains an event that requires manual reconciliation");
+    }
+    const matches = (events, eventType) => events.filter((event) => event.eventType === eventType);
+    const exactlyOne = (events, eventType) => {
+      const found = matches(events, eventType);
+      if (found.length !== 1) {
+        throw new ConflictError(`Pickup history must contain exactly one ${eventType} event`);
+      }
+      return found[0];
+    };
+    const zeroOrOne = (events, eventType) => {
+      const found = matches(events, eventType);
+      if (found.length > 1) throw new ConflictError(`Pickup history contains duplicate ${eventType} events`);
+      return found[0] || null;
+    };
+    const timestamp = (event, label) => {
+      if (!event || typeof event.createdAt !== "string" || !Number.isFinite(Date.parse(event.createdAt))) {
+        throw new ConflictError(`${label} activity timestamp is missing or invalid`);
+      }
+      return Date.parse(event.createdAt);
+    };
+    const assertDetails = (event, details, label) => {
+      if (!event.details || Object.entries(details).some(([key, value]) => event.details[key] !== value)) {
+        throw new ConflictError(`${label} activity details do not match the task and donation`);
+      }
+    };
+    const assertActor = (event, userId, role, label) => {
+      if (!event || event.actorUserId !== userId || event.actorRole !== role) {
+        throw new ConflictError(`${label} activity actor does not match the verified assignment`);
+      }
+    };
+    const taskCreated = exactlyOne(taskHistory, "TASK_CREATED");
+    const taskClaimed = exactlyOne(taskHistory, "TASK_CLAIMED");
+    const pickupAssigned = exactlyOne(donationHistory, "DONATION_PICKUP_ASSIGNED");
+    const taskInProgress = zeroOrOne(taskHistory, "TASK_IN_PROGRESS");
+    assertDetails(taskCreated, { donationId: donation.donationId, centreId: task.centreId }, "Task creation");
+    assertDetails(pickupAssigned, { taskId: task.taskId, centreId: task.centreId }, "Pickup assignment");
+    assertActor(taskClaimed, expectedVolunteerUserId, "VOLUNTEER", "Claim");
+    if (taskInProgress) assertActor(taskInProgress, expectedVolunteerUserId, "VOLUNTEER", "In-progress transition");
+    if (
+      timestamp(taskCreated, "Task creation") > timestamp(taskClaimed, "Claim")
+      || timestamp(pickupAssigned, "Pickup assignment") > timestamp(taskClaimed, "Claim")
+      || (taskInProgress && timestamp(taskClaimed, "Claim") > timestamp(taskInProgress, "In-progress transition"))
+    ) {
+      throw new ConflictError("Pickup claim activity predates task assignment");
+    }
+
+    const taskPickedUp = zeroOrOne(taskHistory, "TASK_PICKED_UP");
+    const donationPickedUp = zeroOrOne(donationHistory, "DONATION_PICKED_UP");
+    const taskDelivered = zeroOrOne(taskHistory, "DONATION_DELIVERED_TO_CENTRE");
+    const taskReceived = zeroOrOne(taskHistory, "CENTRE_RECEIPT_CONFIRMED");
+    const donationReceived = zeroOrOne(donationHistory, "DONATION_RECEIVED");
+    let repairedStatus;
+
+    if (!taskPickedUp && !donationPickedUp) {
+      if (
+        taskDelivered
+        || taskReceived
+        || donationReceived
+        || donation.status !== "PICKUP_ASSIGNED"
+        || task.pickedUpAt !== undefined
+        || task.pickedUpByUserId !== undefined
+        || task.deliveredAt !== undefined
+        || task.deliveredByUserId !== undefined
+        || task.receivedAt !== undefined
+        || task.receivedByUserId !== undefined
+        || task.completedAt !== undefined
+      ) {
+        throw new ConflictError("Pickup records contain evidence that cannot prove pickup was never confirmed");
+      }
+      repairedStatus = "CLAIMED";
+    } else {
+      if (!taskPickedUp || !donationPickedUp) {
+        throw new ConflictError("Task and donation pickup activity is incomplete or contradictory");
+      }
+      assertActor(taskPickedUp, expectedVolunteerUserId, "VOLUNTEER", "Pickup");
+      assertActor(donationPickedUp, expectedVolunteerUserId, "VOLUNTEER", "Donation pickup");
+      assertDetails(donationPickedUp, { taskId: task.taskId }, "Donation pickup");
+      if (
+        task.pickedUpByUserId !== expectedVolunteerUserId
+        || task.pickedUpAt !== taskPickedUp.createdAt
+        || task.pickedUpAt !== donationPickedUp.createdAt
+        || timestamp(taskClaimed, "Claim") > timestamp(taskPickedUp, "Pickup")
+      ) {
+        throw new ConflictError("Pickup timestamps or actor IDs conflict with the task history");
+      }
+
+      if (taskDelivered) {
+        assertActor(taskDelivered, expectedVolunteerUserId, "VOLUNTEER", "Delivery");
+        assertDetails(taskDelivered, { donationId: donation.donationId, centreId: task.centreId }, "Delivery");
+        if (
+          task.deliveredByUserId !== expectedVolunteerUserId
+          || task.deliveredAt !== taskDelivered.createdAt
+          || timestamp(taskPickedUp, "Pickup") > timestamp(taskDelivered, "Delivery")
+        ) {
+          throw new ConflictError("Delivery timestamps or actor IDs conflict with the task history");
+        }
+      } else if (task.deliveredAt !== undefined || task.deliveredByUserId !== undefined) {
+        throw new ConflictError("Delivery timestamps exist without a matching delivery event");
+      }
+
+      if (taskReceived || donationReceived) {
+        if (!taskReceived || !donationReceived || !taskDelivered) {
+          throw new ConflictError("Centre receipt history is incomplete or contradictory");
+        }
+        assertActor(taskReceived, task.receivedByUserId, "CENTRE", "Centre receipt");
+        assertActor(donationReceived, task.receivedByUserId, "CENTRE", "Donation receipt");
+        assertDetails(taskReceived, { donationId: donation.donationId, centreId: task.centreId }, "Centre receipt");
+        assertDetails(donationReceived, {
+          taskId: task.taskId,
+          centreId: task.centreId,
+          actualReceivedQty: donation.actualReceivedQty,
+        }, "Donation receipt");
+        if (
+          donation.status !== "RECEIVED"
+          || !task.receivedByUserId
+          || task.receivedAt !== taskReceived.createdAt
+          || task.completedAt !== task.receivedAt
+          || taskReceived.createdAt !== donationReceived.createdAt
+          || !Number.isSafeInteger(donation.quantity)
+          || donation.actualReceivedQty !== donation.quantity
+          || timestamp(taskDelivered, "Delivery") > timestamp(taskReceived, "Receipt")
+        ) {
+          throw new ConflictError("Centre receipt records conflict with the activity history");
+        }
+        repairedStatus = "COMPLETED";
+      } else if (taskDelivered) {
+        if (
+          donation.status !== "PICKED_UP"
+          || task.receivedAt !== undefined
+          || task.receivedByUserId !== undefined
+          || task.completedAt !== undefined
+        ) {
+          throw new ConflictError("Delivered pickup is not consistently awaiting centre confirmation");
+        }
+        repairedStatus = "AWAITING_CENTRE_CONFIRMATION";
+      } else {
+        if (
+          donation.status !== "PICKED_UP"
+          || task.receivedAt !== undefined
+          || task.receivedByUserId !== undefined
+          || task.completedAt !== undefined
+        ) {
+          throw new ConflictError("Confirmed pickup records do not match the donation status");
+        }
+        repairedStatus = "PICKED_UP";
+      }
+    }
+
+    const updatedAt = isoTimestamp(now);
+    const repairActivity = makeActivityLog({
+      ...actor,
+      eventType: "TASK_STATUS_RECONCILED",
+      targetType: "TASK",
+      targetId: task.taskId,
+      summary: "Administrator reconciled an inconsistent donation pickup task status",
+      details: {
+        donationId: donation.donationId,
+        previousStatus: task.status,
+        repairedStatus,
+        volunteerUserId: expectedVolunteerUserId,
+        verifiedCognitoSub,
+        approvalReference,
+        reviewedActivityLogIds: actualLogIds,
+      },
+    }, dependencies);
+    const taskSnapshot = snapshotCondition(expectedTask, taskSnapshotFields, "taskSnapshot");
+    const donationSnapshot = snapshotCondition(expectedDonation, donationSnapshotFields, "donationSnapshot");
+    const transaction = [
+      {
+        Update: {
+          TableName: tableName,
+          Key: { taskId: task.taskId },
+          UpdateExpression: "SET #status = :repairedStatus, #statusCreatedAt = :nextTaskKey, #updatedAt = :updatedAt",
+          ConditionExpression: `${taskSnapshot.ConditionExpression} AND attribute_not_exists(#taskDiscrepancy)`,
+          ExpressionAttributeNames: {
+            ...taskSnapshot.ExpressionAttributeNames,
+            "#taskDiscrepancy": "discrepancy",
+          },
+          ExpressionAttributeValues: {
+            ...taskSnapshot.ExpressionAttributeValues,
+            ":repairedStatus": repairedStatus,
+            ":nextTaskKey": compositeStatusKey(repairedStatus, task.createdAt, task.taskId),
+            ":updatedAt": updatedAt,
+          },
+        },
+      },
+      {
+        ConditionCheck: {
+          TableName: tables.donations,
+          Key: { donationId: donation.donationId },
+          ConditionExpression: donationSnapshot.ConditionExpression,
+          ExpressionAttributeNames: donationSnapshot.ExpressionAttributeNames,
+          ExpressionAttributeValues: donationSnapshot.ExpressionAttributeValues,
+        },
+      },
+      {
+        ConditionCheck: {
+          TableName: tables.users,
+          Key: { userId: expectedVolunteerUserId },
+          ConditionExpression: "#accountStatus = :active AND #approvedRole = :volunteer",
+          ExpressionAttributeNames: { "#accountStatus": "accountStatus", "#approvedRole": "approvedRole" },
+          ExpressionAttributeValues: { ":active": "ACTIVE", ":volunteer": "VOLUNTEER" },
+        },
+      },
+      {
+        ConditionCheck: {
+          TableName: tables.users,
+          Key: { userId: actorUserId },
+          ConditionExpression: "#accountStatus = :active AND #approvedRole = :admin",
+          ExpressionAttributeNames: { "#accountStatus": "accountStatus", "#approvedRole": "approvedRole" },
+          ExpressionAttributeValues: { ":active": "ACTIVE", ":admin": "ADMIN" },
+        },
+      },
+      activityPut(tables.activityLogs, repairActivity),
+    ];
+    await sendTransactionOrConflict(
+      client,
+      transaction,
+      "Pickup task, donation, identity, or approval changed before repair"
+    );
+    return {
+      taskId: task.taskId,
+      donationId: donation.donationId,
+      previousStatus: task.status,
+      repairedStatus,
+      volunteerUserId: task.volunteerUserId,
+      auditLogId: repairActivity.logId,
+    };
   }
 
   async function createTask(input, actor) {
@@ -206,12 +687,12 @@ function createTasksRepository(dependencies) {
     return null;
   }
 
-  async function claimTask({ taskId, volunteerUserId, actor }) {
+  async function claimTask({ taskId, actor }) {
     const idValue = requireString(taskId, "taskId");
-    const volunteerId = requireString(volunteerUserId, "volunteerUserId");
-    if (!actor || actor.actorUserId !== volunteerId || actor.actorRole !== "VOLUNTEER") {
-      throw new ValidationError("Claiming volunteer must match the authenticated volunteer actor");
+    if (!actor || actor.actorRole !== "VOLUNTEER") {
+      throw new ValidationError("Only an authenticated volunteer can claim a task");
     }
+    const volunteerId = requireString(actor.actorUserId, "actor.actorUserId");
     const current = await getTask(idValue);
     if (!current) throw new NotFoundError("Task not found");
     if (current.status !== "OPEN") throw new ConflictError("Task is no longer available");
@@ -256,13 +737,11 @@ function createTasksRepository(dependencies) {
   }
 
   function requireAssignedVolunteer(task, actor, status) {
-    if (
-      task.status !== status
-      || !actor
-      || actor.actorRole !== "VOLUNTEER"
-      || actor.actorUserId !== task.volunteerUserId
-    ) {
+    if (!actor || actor.actorRole !== "VOLUNTEER" || actor.actorUserId !== task.volunteerUserId) {
       throw new ConflictError("Only the assigned volunteer can update this pickup task at its current status");
+    }
+    if (task.status !== status) {
+      throw new ConflictError(`Pickup task must be ${status} before this action`);
     }
   }
 
@@ -815,6 +1294,7 @@ function createTasksRepository(dependencies) {
       throw new ValidationError(`Unsupported task status transition: ${expectedStatus} -> ${status}`);
     }
     if ([
+      "IN_PROGRESS",
       "PICKED_UP",
       "AWAITING_CENTRE_CONFIRMATION",
       "COMPLETED",
@@ -825,10 +1305,6 @@ function createTasksRepository(dependencies) {
     const current = await getTask(taskId);
     if (!current) throw new NotFoundError("Task not found");
     if (current.status !== expectedStatus) throw new ConflictError("Task status changed; reload before updating");
-    if (current.taskType === "DONATION_PICKUP" && status === "IN_PROGRESS") {
-      throw new ValidationError("Donation pickup tasks require explicit pickup confirmation");
-    }
-
     const updatedAt = isoTimestamp(now);
     const names = {
       "#status": "status",
@@ -882,6 +1358,7 @@ function createTasksRepository(dependencies) {
     listByStatus,
     listByVolunteer,
     markDonationDelivered,
+    repairInProgressDonationPickupTask,
     reportDonationDiscrepancy,
     updateStatus,
   };
