@@ -338,6 +338,8 @@ export interface CentrePickupNotification {
   summary: string
   createdAt: string
   details?: Record<string, unknown>
+  /** Read state for this centre; dismissed notifications are not returned at all. */
+  read?: boolean
 }
 
 export async function listCentrePickupTasks(
@@ -385,6 +387,25 @@ export async function listCentrePickupNotifications(): Promise<CentrePickupNotif
     throw new Error(result.message || 'The centre notification response was invalid.')
   }
   return result.data.items
+}
+
+async function updateCentreNotifications(action: 'read' | 'dismiss', logIds: string[]): Promise<void> {
+  if (logIds.length === 0) return
+  // The API accepts at most 50 ids per request.
+  for (let start = 0; start < logIds.length; start += 50) {
+    await apiRequest<ApiResponse<unknown>>(`/centre/notifications/${action}`, {
+      method: 'POST',
+      body: JSON.stringify({ logIds: logIds.slice(start, start + 50) }),
+    })
+  }
+}
+
+export function markCentreNotificationsRead(logIds: string[]): Promise<void> {
+  return updateCentreNotifications('read', logIds)
+}
+
+export function dismissCentreNotifications(logIds: string[]): Promise<void> {
+  return updateCentreNotifications('dismiss', logIds)
 }
 
 export async function confirmCentrePickupReceipt(

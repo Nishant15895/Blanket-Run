@@ -156,6 +156,12 @@
 .centre-pickup-panel { margin-bottom: 24px; }
 .centre-arrival-notifications { display: flex; flex-direction: column; gap: 10px; }
 .centre-arrival-notifications h3, .centre-pickup-heading { display: flex; align-items: center; gap: 8px; color: var(--heading); font-size: 17px; }
+.centre-notification-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.centre-notification-bulk, .centre-notification-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.centre-notification { align-items: center; flex-wrap: wrap; }
+.centre-notification-text { flex: 1 1 220px; min-width: 0; }
+.centre-notification .btn { min-height: 44px; }
+.centre-notification-read { border: 1px solid var(--border); background: var(--surface-2); color: var(--text-muted); }
 .centre-pickup-heading { justify-content: space-between; margin: 18px 0 12px; }
 .centre-pickup-task { min-width: 0; align-self: stretch; }
 .centre-pickup-task p { overflow-wrap: anywhere; }

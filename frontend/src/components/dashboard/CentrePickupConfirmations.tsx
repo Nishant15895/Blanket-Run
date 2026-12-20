@@ -1,10 +1,12 @@
 import { useEffect, useState } from 'react'
-import { Bell, CheckCircle2, ClipboardList, MapPin, RefreshCw, TriangleAlert } from 'lucide-react'
+import { Bell, BellOff, Check, CheckCheck, CheckCircle2, ClipboardList, MapPin, RefreshCw, TriangleAlert, X } from 'lucide-react'
 import { useToast } from '../../context/toast'
 import { friendlyMessage } from '../../services/errors'
 import {
   confirmCentrePickupReceipt,
+  dismissCentreNotifications,
   listCentrePickupNotifications,
+  markCentreNotificationsRead,
   listCentrePickupTasks,
   listRecentCentrePickupTasks,
   reportCentrePickupDiscrepancy,
@@ -45,6 +47,7 @@ export default function CentrePickupConfirmations() {
   const [actualQuantities, setActualQuantities] = useState<Record<string, string>>({})
   const [discrepancyReasons, setDiscrepancyReasons] = useState<Record<string, string>>({})
   const [refreshKey, setRefreshKey] = useState(0)
+  const [notificationBusy, setNotificationBusy] = useState(false)
 
   useEffect(() => {
     let active = true
@@ -98,6 +101,29 @@ export default function CentrePickupConfirmations() {
         ?? '')
       : stored
   }
+
+  async function updateNotifications(action: 'read' | 'dismiss', logIds: string[]) {
+    if (logIds.length === 0) return
+    const previous = notifications
+    const ids = new Set(logIds)
+    // Optimistic update; roll back if the server rejects it.
+    setNotifications((current) => action === 'dismiss'
+      ? current.filter((item) => !ids.has(item.logId))
+      : current.map((item) => (ids.has(item.logId) ? { ...item, read: true } : item)))
+    setNotificationBusy(true)
+    try {
+      if (action === 'read') await markCentreNotificationsRead(logIds)
+      else await dismissCentreNotifications(logIds)
+    } catch (actionError) {
+      setNotifications(previous)
+      toast.show('error', friendlyMessage(actionError))
+    } finally {
+      setNotificationBusy(false)
+    }
+  }
+
+  const unreadIds = notifications.filter((item) => !item.read).map((item) => item.logId)
+  const readIds = notifications.filter((item) => item.read).map((item) => item.logId)
 
   async function confirmReceipt(item: CentrePickupQueueItem) {
     if (!item.donation) return
@@ -173,18 +199,55 @@ export default function CentrePickupConfirmations() {
 
       {notifications.length > 0 && (
         <section className="centre-arrival-notifications" aria-label="Donation arrival notifications">
-          <h3><Bell size={17} /> Donations on the way</h3>
+          <div className="centre-notification-header">
+            <h3>
+              <Bell size={17} /> Donations on the way
+              {unreadIds.length > 0 && <span className="pill pill-warning">{unreadIds.length} unread</span>}
+            </h3>
+            <div className="centre-notification-bulk">
+              {unreadIds.length > 0 && (
+                <button className="btn btn-ghost" type="button" disabled={notificationBusy}
+                  onClick={() => void updateNotifications('read', unreadIds)}>
+                  <CheckCheck size={16} /> Mark all as read
+                </button>
+              )}
+              {readIds.length > 0 && (
+                <button className="btn btn-ghost" type="button" disabled={notificationBusy}
+                  onClick={() => void updateNotifications('dismiss', readIds)}>
+                  <BellOff size={16} /> Dismiss read
+                </button>
+              )}
+            </div>
+          </div>
           {notifications.map((notification) => (
-            <div className="banner banner-alert" key={notification.logId} role="status">
+            <div
+              className={`banner ${notification.read ? 'centre-notification-read' : 'banner-alert'} centre-notification`}
+              key={notification.logId}
+              role="status"
+            >
               <Bell size={18} aria-hidden="true" />
-              <div>
+              <div className="centre-notification-text">
                 <strong>{notification.summary}</strong>
                 <span>
+                  {notification.read ? 'Read · ' : ''}
                   {notificationDonationId(notification)
                     ? `Donation ${notificationDonationId(notification)} · `
                     : ''}
                   {new Date(notification.createdAt).toLocaleString()}
                 </span>
+              </div>
+              <div className="centre-notification-actions">
+                {!notification.read && (
+                  <button className="btn btn-ghost" type="button" disabled={notificationBusy}
+                    onClick={() => void updateNotifications('read', [notification.logId])}>
+                    <Check size={16} /> Mark as read
+                  </button>
+                )}
+                <button className="btn btn-ghost" type="button" disabled={notificationBusy}
+                  aria-label="Dismiss notification" title="Dismiss"
+                  onClick={() => void updateNotifications('dismiss', [notification.logId])}>
+                  <X size={16} /> Dismiss
+                </button>
               </div>
             </div>
           ))}

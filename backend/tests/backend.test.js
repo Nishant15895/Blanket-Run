@@ -1002,6 +1002,7 @@ test("pickup workflow enforces volunteer and centre roles through centre receipt
       createdAt: "2026-12-19T09:00:00.000Z",
     },
   ];
+  const notificationState = {};
   const database = {
     users: {
       async getUser(userId) {
@@ -1013,7 +1014,21 @@ test("pickup workflow enforces volunteer and centre roles through centre receipt
         const managerUserId = centreId === "centre-1"
           ? "centre-manager-1"
           : "centre-manager-2";
-        return { centreId, name: `Centre ${centreId}`, status: "ACTIVE", managerUserId };
+        return {
+          centreId,
+          name: `Centre ${centreId}`,
+          status: "ACTIVE",
+          managerUserId,
+          ...(notificationState[centreId] || {}),
+        };
+      },
+      async updateNotificationState({ centreId, logIds, state }) {
+        const attribute = state === "READ" ? "notificationReadIds" : "notificationDismissedIds";
+        notificationState[centreId] = notificationState[centreId] || {};
+        const ids = notificationState[centreId][attribute] || new Set();
+        logIds.forEach((logId) => ids.add(logId));
+        notificationState[centreId][attribute] = ids;
+        return { logIds, state };
       },
     },
     donations: {
@@ -1171,6 +1186,22 @@ test("pickup workflow enforces volunteer and centre roles through centre receipt
   const notification = await request("GET", "/centre/notifications", "centre-token");
   assert.equal(notification.statusCode, 200);
   assert.equal(JSON.parse(notification.body).data.items[0].eventType, "DONATION_ON_THE_WAY");
+  assert.equal(JSON.parse(notification.body).data.items[0].read, false);
+
+  const markRead = await request("POST", "/centre/notifications/read", "centre-token", { logIds: ["notification-1"] });
+  assert.equal(markRead.statusCode, 200);
+  const afterRead = await request("GET", "/centre/notifications", "centre-token");
+  assert.equal(JSON.parse(afterRead.body).data.items[0].read, true);
+  const otherCentreList = await request("GET", "/centre/notifications", "other-centre-token");
+  assert.equal(JSON.parse(otherCentreList.body).data.items[0].read, false);
+  const volunteerRead = await request("POST", "/centre/notifications/read", "volunteer-token", { logIds: ["notification-1"] });
+  assert.equal(volunteerRead.statusCode, 403);
+
+  const dismiss = await request("POST", "/centre/notifications/dismiss", "centre-token", { logIds: ["notification-1"] });
+  assert.equal(dismiss.statusCode, 200);
+  const afterDismiss = await request("GET", "/centre/notifications", "centre-token");
+  assert.equal(JSON.parse(afterDismiss.body).data.items.length, 0);
+  assert.equal(tasks[0].status, "PICKED_UP", "notification state must not touch the pickup task");
 
   const delivered = await request(
     "PATCH",
