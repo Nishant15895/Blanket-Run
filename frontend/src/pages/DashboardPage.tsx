@@ -1,8 +1,14 @@
 
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react'
-import { CheckCircle2 } from 'lucide-react'
+import { CheckCircle2, HandHeart, MapPin, RefreshCw } from 'lucide-react'
 import { apiRequest } from '../services/api'
 import { DonationPhotos } from '../components/common/DonationPhotos'
+import {
+  centreNeedAddressText,
+  centreNeedCategoryLabel,
+  listOpenCentreNeeds,
+  type CentreNeed,
+} from '../services/authClient'
 
 type DonationStatus =
   | 'PENDING'
@@ -28,6 +34,7 @@ type Donation = {
     country?: string
   }
   preferredCentreId: string
+  centreNeedId?: string
   status: DonationStatus
   createdAt: string
 }
@@ -168,6 +175,70 @@ export default function DashboardPage() {
   const [description, setDescription] = useState('')
   const [selectedImages, setSelectedImages] = useState<SelectedImage[]>([])
   const previewUrls = useRef(new Set<string>())
+  const formRef = useRef<HTMLElement | null>(null)
+  const [needs, setNeeds] = useState<CentreNeed[]>([])
+  const [needsLoading, setNeedsLoading] = useState(true)
+  const [needsError, setNeedsError] = useState('')
+  const [selectedNeed, setSelectedNeed] = useState<CentreNeed | null>(null)
+  const [tab, setTab] = useState<'donations' | 'requests'>('donations')
+
+  async function loadNeeds() {
+    setNeedsLoading(true)
+    try {
+      setNeeds(await listOpenCentreNeeds())
+      setNeedsError('')
+    } catch (err) {
+      setNeedsError(err instanceof Error ? err.message : 'Unable to load centre requests.')
+    } finally {
+      setNeedsLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    let active = true
+    listOpenCentreNeeds().then(
+      (items) => {
+        if (!active) return
+        setNeeds(items)
+        setNeedsError('')
+      },
+      (err: unknown) => {
+        if (active) setNeedsError(err instanceof Error ? err.message : 'Unable to load centre requests.')
+      }
+    ).finally(() => {
+      if (active) setNeedsLoading(false)
+    })
+    return () => {
+      active = false
+    }
+  }, [])
+
+  function donateToNeed(need: CentreNeed) {
+    setTab('donations')
+    setSelectedNeed(need)
+    setItemCategory(need.itemCategory)
+    setPreferredCentreId(need.centreId)
+    setQuantity(String(Math.min(need.remainingQty, Math.max(1, Number(quantity) || 1))))
+    setMessage('')
+    setError('')
+    setShowForm(true)
+    window.requestAnimationFrame(() => formRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }))
+  }
+
+  function clearSelectedNeed() {
+    setSelectedNeed(null)
+  }
+
+  // The donor may change the centre or item at any time; the donation then stops counting toward the request.
+  function changeCategory(value: string) {
+    setItemCategory(value)
+    if (selectedNeed && value !== selectedNeed.itemCategory) setSelectedNeed(null)
+  }
+
+  function changeCentre(value: string) {
+    setPreferredCentreId(value)
+    if (selectedNeed && value !== selectedNeed.centreId) setSelectedNeed(null)
+  }
 
   useEffect(() => () => {
     previewUrls.current.forEach((url) => URL.revokeObjectURL(url))
@@ -287,6 +358,10 @@ export default function DashboardPage() {
       setError('Please select an active collection centre.')
       return
     }
+    if (selectedNeed && Number(quantity) > selectedNeed.remainingQty) {
+      setError(`This centre request only needs ${selectedNeed.remainingQty} more. Lower the quantity, or choose "Donate without this request" to give more.`)
+      return
+    }
 
     setSubmitting(true)
 
@@ -360,12 +435,19 @@ export default function DashboardPage() {
           preferredCentreId,
           pickupAddress: pickupAddress.trim(),
           ...(description.trim() ? { description: description.trim() } : {}),
+          ...(selectedNeed ? { centreNeedId: selectedNeed.needId } : {}),
           photoUrls,
         }),
       })
 
-      setMessage('Your donation has been submitted successfully.')
+      setMessage(
+        selectedNeed
+          ? `Thank you! Your donation for ${selectedNeed.centreName ?? 'the centre'}'s request has been submitted.`
+          : 'Your donation has been submitted successfully.'
+      )
       setShowForm(false)
+      setSelectedNeed(null)
+      void loadNeeds()
       selectedImages.forEach((image) => {
         URL.revokeObjectURL(image.previewUrl)
         previewUrls.current.delete(image.previewUrl)
@@ -397,6 +479,7 @@ export default function DashboardPage() {
       setMessage('Donation cancelled successfully.')
       setLoading(true)
       await loadDashboard()
+      void loadNeeds()
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to cancel donation.')
     }
@@ -448,6 +531,17 @@ export default function DashboardPage() {
         .donor-success svg { flex:0 0 auto; margin-top:1px; color:var(--success); }
         .donor-error { border-color:var(--danger); background:var(--danger-bg); color:var(--danger); }
         .donor-muted { opacity:.7; }
+        .donor-needs { margin-bottom:28px; }
+        .donor-need-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,280px),1fr)); gap:16px; }
+        .donor-need-card { display:flex; flex-direction:column; gap:10px; }
+        .donor-need-card.selected { border-color:var(--primary, var(--border)); box-shadow:0 0 0 2px var(--focus, transparent); }
+        .donor-need-card .btn { margin-top:auto; min-height:44px; }
+        .donor-need-count { display:inline-flex; align-items:center; padding:4px 10px; border-radius:999px; background:var(--warning-bg); color:var(--warning); font-size:13px; font-weight:700; white-space:nowrap; }
+        .donor-need-description { margin:0; overflow-wrap:anywhere; }
+        .donor-need-address { display:flex; align-items:flex-start; gap:6px; margin:0; overflow-wrap:anywhere; }
+        .donor-need-address svg { flex:0 0 auto; margin-top:3px; }
+        .donor-need-banner { align-items:center; flex-wrap:wrap; }
+        .donor-need-banner span { flex:1 1 220px; }
         @media(max-width:760px) { .donor-stats { grid-template-columns:repeat(2,minmax(0,1fr)); } }
         @media(max-width:520px) { .donor-form { grid-template-columns:1fr; } .donor-field.full { grid-column:auto; } }
       `}</style>
@@ -463,12 +557,15 @@ export default function DashboardPage() {
           className="btn btn-primary"
           type="button"
           onClick={() => {
-            setShowForm((value) => !value)
+            const opening = !(showForm && tab === 'donations')
+            setTab('donations')
+            setShowForm(opening)
+            setSelectedNeed(null)
             setMessage('')
             setError('')
           }}
         >
-          {showForm ? 'Close form' : '+ Donate items'}
+          {showForm && tab === 'donations' ? 'Close form' : '+ Donate items'}
         </button>
       </header>
 
@@ -480,6 +577,31 @@ export default function DashboardPage() {
         </div>
       )}
 
+      <div className="tabs" role="tablist" aria-label="Donor sections">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'donations'}
+          className={tab === 'donations' ? 'active' : ''}
+          onClick={() => setTab('donations')}
+        >
+          My donations <span>{donations.length}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'requests'}
+          className={tab === 'requests' ? 'active' : ''}
+          onClick={() => {
+            setTab('requests')
+            void loadNeeds()
+          }}
+        >
+          <HandHeart size={16} aria-hidden="true" /> Centre requests <span>{needs.length}</span>
+        </button>
+      </div>
+
+      {tab === 'donations' && (
       <section className="donor-stats">
         <div className="donor-stat">
           <span>Total donations</span>
@@ -499,10 +621,80 @@ export default function DashboardPage() {
         </div>
       </section>
 
-      {showForm && (
-        <section className="donor-panel">
+      )}
+
+      {tab === 'requests' && (
+      <section className="donor-needs">
+        <div className="donor-header">
+          <div>
+            <h2>Centre requests</h2>
+            <p className="donor-muted">Collection centres have asked for these items. Pick a request to donate to that centre, or use Donate items to give to any centre you like.</p>
+          </div>
+          <button className="btn btn-secondary" type="button" onClick={() => void loadNeeds()} disabled={needsLoading}>
+            <RefreshCw size={16} /> Refresh
+          </button>
+        </div>
+        {needsLoading && needs.length === 0 ? (
+          <div className="donor-panel">Loading centre requests...</div>
+        ) : needsError && needs.length === 0 ? (
+          <div className="donor-message donor-error">{needsError}</div>
+        ) : needs.length === 0 ? (
+          <div className="donor-panel">
+            <h3>No open requests right now</h3>
+            <p className="donor-muted">You can still donate to any centre with the Donate items button.</p>
+          </div>
+        ) : (
+          <div className="donor-need-grid">
+            {needs.map((need) => (
+              <article
+                className={`donation-card donor-need-card${selectedNeed?.needId === need.needId ? ' selected' : ''}`}
+                key={need.needId}
+              >
+                <div className="donation-top">
+                  <div>
+                    <h3>{centreNeedCategoryLabel(need.itemCategory)}</h3>
+                    <p className="donor-muted">{need.centreName ?? 'Collection centre'}</p>
+                  </div>
+                  <span className="donor-need-count">{need.remainingQty} needed</span>
+                </div>
+                {need.description && <p className="donor-need-description">{need.description}</p>}
+                <div className="donation-meta">
+                  <span>Requested: {need.requestedQty}</span>
+                  <span>Promised by donors: {need.pledgedQty}</span>
+                  <span>Posted: {formatDate(need.createdAt)}</span>
+                </div>
+                {need.centreAddress && (
+                  <p className="donor-muted donor-need-address">
+                    <MapPin size={15} aria-hidden="true" /> {centreNeedAddressText(need.centreAddress)}
+                  </p>
+                )}
+                <button className="btn btn-primary" type="button" onClick={() => donateToNeed(need)}>
+                  <HandHeart size={17} aria-hidden="true" /> Donate to this centre
+                </button>
+              </article>
+            ))}
+          </div>
+        )}
+      </section>
+      )}
+
+      {tab === 'donations' && showForm && (
+        <section className="donor-panel" ref={formRef}>
           <h2>Submit a donation</h2>
           <p className="donor-muted">Enter the item and pickup details below.</p>
+          {selectedNeed && (
+            <div className="donor-message donor-need-banner" role="status">
+              <HandHeart size={18} aria-hidden="true" />
+              <span>
+                Donating to <strong>{selectedNeed.centreName ?? 'this centre'}</strong>&apos;s request for{' '}
+                {centreNeedCategoryLabel(selectedNeed.itemCategory).toLowerCase()} ({selectedNeed.remainingQty} still needed).
+                You can still change the centre or item; the donation then won&apos;t count toward this request.
+              </span>
+              <button className="btn btn-secondary" type="button" onClick={clearSelectedNeed} disabled={submitting}>
+                Donate without this request
+              </button>
+            </div>
+          )}
 
           <form className="donor-form" onSubmit={submitDonation}>
             <div className="donor-field">
@@ -510,7 +702,7 @@ export default function DashboardPage() {
               <select
                 id="itemCategory"
                 value={itemCategory}
-                onChange={(e) => setItemCategory(e.target.value)}
+                onChange={(e) => changeCategory(e.target.value)}
                 required
               >
                 {categories.map((category) => (
@@ -527,6 +719,7 @@ export default function DashboardPage() {
                 id="quantity"
                 type="number"
                 min="1"
+                max={selectedNeed ? selectedNeed.remainingQty : undefined}
                 step="1"
                 value={quantity}
                 onChange={(e) => setQuantity(e.target.value)}
@@ -553,7 +746,7 @@ export default function DashboardPage() {
               <select
                 id="preferredCentre"
                 value={preferredCentreId}
-                onChange={(e) => setPreferredCentreId(e.target.value)}
+                onChange={(e) => changeCentre(e.target.value)}
                 required
               >
                 <option value="">Choose a centre</option>
@@ -657,7 +850,10 @@ export default function DashboardPage() {
               <button
                 className="btn btn-secondary"
                 type="button"
-                onClick={() => setShowForm(false)}
+                onClick={() => {
+                  setShowForm(false)
+                  setSelectedNeed(null)
+                }}
                 disabled={submitting}
               >
                 Cancel
@@ -667,6 +863,7 @@ export default function DashboardPage() {
         </section>
       )}
 
+      {tab === 'donations' && (
       <section>
         <div className="donor-header">
           <div>
@@ -706,6 +903,7 @@ export default function DashboardPage() {
                   <span>Quantity: {donation.quantity}</span>
                   <span>Condition: {donation.condition}</span>
                   <span>Centre: {centreNames[donation.preferredCentreId] ?? donation.preferredCentreId}</span>
+                  {donation.centreNeedId && <span>For a centre request</span>}
                   <span>Date: {formatDate(donation.createdAt)}</span>
                 </div>
 
@@ -735,6 +933,7 @@ export default function DashboardPage() {
           </div>
         )}
       </section>
+      )}
     </main>
   )
 }

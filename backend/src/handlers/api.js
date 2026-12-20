@@ -8,6 +8,7 @@ const { createUploadService } = require("../services/s3Uploads");
 const { createAdminRoutes } = require("./admin");
 const { createAuthRoutes } = require("./auth");
 const { createDonationPhotoRoutes } = require("./donationPhotos");
+const { createCentreNeedRoutes } = require("./centreNeeds");
 const { createDonationRoutes } = require("./donations");
 const { createInventoryRoutes } = require("./inventory");
 const { createRequestRoutes } = require("./requests");
@@ -101,12 +102,14 @@ function createHandler(options = {}) {
     logger,
     verifyToken: options.verifyToken,
   };
+
   const routes = [
     ...createAuthRoutes(routeContext),
     ...createAdminRoutes(routeContext),
     ...createDonationRoutes(routeContext),
     ...createDonationPhotoRoutes(routeContext),
     ...createInventoryRoutes(routeContext),
+    ...createCentreNeedRoutes(routeContext),
     ...createRequestRoutes(routeContext),
     ...createVolunteerRoutes(routeContext),
   ];
@@ -140,18 +143,30 @@ function createHandler(options = {}) {
       validateOrigin(event, method, environment);
       let matched;
       let params;
+
       for (const route of routes) {
-        const routeParams = pathParameters({ ...event, rawPath: path }, route.pattern);
+        const routeParams = pathParameters(
+          { ...event, rawPath: path },
+          route.pattern
+        );
+
         if (route.method === method && routeParams) {
           matched = route;
           params = routeParams;
           break;
         }
       }
+
       if (!matched) throw new HttpError(404, "API route not found");
 
-      const body = ["POST", "PUT", "PATCH", "DELETE"].includes(method) ? parseBody(event) : {};
-      const identity = matched.public ? null : await authenticate(event);
+      const body = ["POST", "PUT", "PATCH", "DELETE"].includes(method)
+        ? parseBody(event)
+        : {};
+
+      const identity = matched.public
+        ? null
+        : await authenticate(event);
+
       if (matched.roles) requireRoles(identity, matched.roles);
 
       const result = await matched.run({
@@ -161,6 +176,7 @@ function createHandler(options = {}) {
         params,
         database,
       });
+
       return successResponse(result.data, result.message, {
         event,
         environment,
@@ -180,6 +196,7 @@ function createHandler(options = {}) {
 }
 
 let defaultHandler;
+
 async function handler(event, context) {
   try {
     if (!defaultHandler) defaultHandler = createHandler();

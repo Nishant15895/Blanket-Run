@@ -14,6 +14,7 @@ import {
 import { friendlyMessage } from '../services/errors'
 import { EmptyState, ErrorState, LoadingState } from '../components/common/States'
 import CentrePickupConfirmations from '../components/dashboard/CentrePickupConfirmations'
+import CentreNeedsPanel from '../components/dashboard/CentreNeedsPanel'
 
 const categories = [
   { value: 'BLANKET', label: 'Blankets' },
@@ -22,7 +23,8 @@ const categories = [
   { value: 'OTHER_WINTER_ESSENTIALS', label: 'Other winter essentials' },
 ]
 
-function addressText(address: ShelterRequest['deliveryAddress']) {
+function addressText(address: ShelterRequest['deliveryAddress'] | undefined) {
+  if (!address) return ''
   if (typeof address === 'string') return address
   return [
     address.line1,
@@ -30,10 +32,11 @@ function addressText(address: ShelterRequest['deliveryAddress']) {
     address.region,
     address.postalCode,
     address.country,
-  ].join(', ')
+  ].filter(Boolean).join(', ')
 }
 
-function statusLabel(status: ShelterRequest['status']) {
+function statusLabel(status: ShelterRequest['status'] | undefined) {
+  if (!status) return 'Unknown'
   return status.replaceAll('_', ' ').toLowerCase().replace(/\b\w/g, (letter) =>
     letter.toUpperCase()
   )
@@ -215,7 +218,10 @@ export default function ShelterNeedsPage() {
       )}
 
       {isAssignedCentre && centreStatus === 'ACTIVE' && (
-        <CentrePickupConfirmations />
+        <>
+          <CentreNeedsPanel />
+          <CentrePickupConfirmations />
+        </>
       )}
 
       {awaitingCentreActivation ? (
@@ -294,7 +300,7 @@ export default function ShelterNeedsPage() {
             <article className="card" key={request.requestId}>
               <header className="card-header">
                 <div>
-                  <h2>{request.itemCategory.replaceAll('_', ' ')}</h2>
+                  <h2>{(request.itemCategory ?? 'Request').replaceAll('_', ' ')}</h2>
                   <p className="muted">
                     {isAdmin || isAssignedCentre ? request.shelterName : 'Your organization'}
                     {' · '}Request {request.requestId}
@@ -305,13 +311,15 @@ export default function ShelterNeedsPage() {
 
               <dl className="need-numbers">
                 <div><dt>Requested</dt><dd>{request.requestedQty}</dd></div>
-                <div><dt>Approved</dt><dd>{request.approvedQty}</dd></div>
-                <div><dt>Delivered</dt><dd>{request.deliveredQty}</dd></div>
+                <div><dt>Approved</dt><dd>{request.approvedQty ?? 0}</dd></div>
+                <div><dt>Delivered</dt><dd>{request.deliveredQty ?? 0}</dd></div>
               </dl>
 
-              <p className="muted">
-                <MapPin size={16} /> {addressText(request.deliveryAddress)}
-              </p>
+              {addressText(request.deliveryAddress) && (
+                <p className="muted">
+                  <MapPin size={16} /> {addressText(request.deliveryAddress)}
+                </p>
+              )}
               <p className="muted">
                 Submitted {new Date(request.createdAt).toLocaleDateString()}
               </p>

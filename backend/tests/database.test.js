@@ -1687,3 +1687,201 @@ test("centre notification state is stored on the centre with an atomic ADD and v
   await assert.rejects(db.centres.updateNotificationState({ centreId: "centre-1", logIds: ["log-1"], state: "DELETED" }), ValidationError);
   assert.equal(client.calls.length, 2);
 });
+
+test("centre needs are created one per goods type in a single transaction", async () => {
+  const client = createMockClient(() => ({}));
+  const db = createDb(client);
+  const needs = await db.centreNeeds.createNeeds({
+    centreId: "centre-1",
+    items: [
+      { itemCategory: "SWEATER", requestedQty: 10, description: "Kids sizes" },
+      { itemCategory: "blankets", requestedQty: 5 },
+    ],
+    actor: { actorUserId: "centre-manager-1", actorRole: "CENTRE" },
+  });
+  assert.equal(needs.length, 2);
+  assert.deepEqual(needs.map((need) => [need.itemCategory, need.requestedQty, need.remainingQty, need.status]), [
+    ["SWEATER", 10, 10, "OPEN"],
+    ["BLANKET", 5, 5, "OPEN"],
+  ]);
+  assert.equal(needs[0].description, "Kids sizes");
+  const items = client.calls[0].input.TransactItems;
+  assert.equal(items[0].ConditionCheck.TableName, "Centres");
+  const puts = items.filter((item) => item.Put && item.Put.TableName === "ShelterRequests").map((item) => item.Put.Item);
+  assert.equal(puts.length, 2);
+  for (const put of puts) {
+    assert.equal(put.recordType, "CENTRE_NEED");
+    assert.equal(put.status, "NEED_OPEN");
+    assert.equal(put.assignedCentreId, "centre-1");
+    assert.equal(put.pledgedQty, 0);
+    assert.equal("shelterUserId" in put, false);
+    assert.match(put.statusCreatedAt, /^NEED_OPEN#/);
+  }
+
+  await assert.rejects(db.centreNeeds.createNeeds({
+    centreId: "centre-1",
+    items: [{ itemCategory: "SWEATER", requestedQty: 1 }, { itemCategory: "SWEATERS", requestedQty: 2 }],
+    actor: { actorUserId: "centre-manager-1", actorRole: "CENTRE" },
+  }), ValidationError);
+  await assert.rejects(db.centreNeeds.createNeeds({
+    centreId: "centre-1",
+    items: [{ itemCategory: "SWEATER", requestedQty: 0 }],
+    actor: { actorUserId: "centre-manager-1", actorRole: "CENTRE" },
+  }), ValidationError);
+  await assert.rejects(db.centreNeeds.createNeeds({
+    centreId: "centre-1",
+    items: [],
+    actor: { actorUserId: "centre-manager-1", actorRole: "CENTRE" },
+  }), ValidationError);
+  assert.equal(client.calls.length, 1);
+});
+
+test("open centre needs are hydrated from the base table and hide filled, closed and inactive-centre needs", async () => {
+  const records = {
+    "need-1": { requestId: "need-1", recordType: "CENTRE_NEED", centreId: "centre-1", itemCategory: "SWEATER", requestedQty: 10, pledgedQty: 4, description: "Warm", status: "NEED_OPEN", createdAt: "2026-12-17T01:00:00.000Z", updatedAt: "2026-12-17T01:00:00.000Z" },
+    "need-2": { requestId: "need-2", recordType: "CENTRE_NEED", centreId: "centre-1", itemCategory: "BLANKET", requestedQty: 3, pledgedQty: 3, status: "NEED_OPEN", createdAt: "2026-12-17T02:00:00.000Z", updatedAt: "2026-12-17T02:00:00.000Z" },
+    "need-3": { requestId: "need-3", recordType: "CENTRE_NEED", centreId: "centre-off", itemCategory: "JACKET", requestedQty: 3, pledgedQty: 0, status: "NEED_OPEN", createdAt: "2026-12-17T03:00:00.000Z", updatedAt: "2026-12-17T03:00:00.000Z" },
+    "need-4": { requestId: "need-4", recordType: "CENTRE_NEED", centreId: "centre-1", itemCategory: "JACKET", requestedQty: 3, pledgedQty: 0, status: "NEED_CLOSED", createdAt: "2026-12-17T04:00:00.000Z", updatedAt: "2026-12-17T04:00:00.000Z" },
+  };
+  const centres = {
+    "centre-1": { centreId: "centre-1", name: "North Centre", status: "ACTIVE", address: { line1: "1 North St", city: "Sydney", region: "NSW", postalCode: "2000", country: "AU" } },
+    "centre-off": { centreId: "centre-off", name: "Closed Centre", status: "INACTIVE" },
+  };
+  const client = createMockClient((command) => {
+    if (command instanceof QueryCommand) {
+      // GSI projection: only keys and a few attributes, never recordType or pledgedQty.
+      return { Items: ["need-1", "need-2", "need-3", "need-4"].map((requestId) => ({ requestId, status: "NEED_OPEN" })) };
+    }
+    if (command instanceof GetCommand) {
+      const key = command.input.Key;
+      return { Item: key.requestId ? records[key.requestId] : centres[key.centreId] };
+    }
+    throw new Error("Listing must not write");
+  });
+  const db = createDb(client);
+  const needs = await db.centreNeeds.listOpen();
+  assert.deepEqual(needs.map((need) => need.needId), ["need-1"]);
+  assert.equal(needs[0].remainingQty, 6);
+  assert.equal(needs[0].centreName, "North Centre");
+  assert.equal(needs[0].centreAddress.line1, "1 North St");
+  assert.equal(needs[0].description, "Warm");
+  const query = client.calls.find((command) => command instanceof QueryCommand).input;
+  assert.equal(query.IndexName, "status-created-index");
+  assert.equal(query.ExpressionAttributeValues[":open"], "NEED_OPEN");
+});
+
+test("closing a centre need is limited to the owning centre and is conditional", async () => {
+  const record = { requestId: "need-1", recordType: "CENTRE_NEED", centreId: "centre-1", itemCategory: "SWEATER", requestedQty: 10, pledgedQty: 0, status: "NEED_OPEN", createdAt: "2026-12-17T01:00:00.000Z", updatedAt: "2026-12-17T01:00:00.000Z" };
+  const client = createMockClient((command) => {
+    if (command instanceof GetCommand) return { Item: record };
+    return {};
+  });
+  const db = createDb(client);
+  const actor = { actorUserId: "centre-manager-1", actorRole: "CENTRE" };
+  await assert.rejects(db.centreNeeds.closeNeed({ needId: "need-1", centreId: "centre-2", actor }), NotFoundError);
+  const closed = await db.centreNeeds.closeNeed({ needId: "need-1", centreId: "centre-1", actor });
+  assert.equal(closed.status, "CLOSED");
+  const update = client.calls.find((command) => command instanceof TransactWriteCommand).input.TransactItems[0].Update;
+  assert.match(update.ConditionExpression, /#status = :open/);
+  assert.equal(update.ExpressionAttributeValues[":closed"], "NEED_CLOSED");
+  assert.match(update.ExpressionAttributeValues[":statusCreatedAt"], /^NEED_CLOSED#/);
+});
+
+test("a shelter request record is never treated as a centre need", async () => {
+  const client = createMockClient(() => ({ Item: { requestId: "request-1", shelterUserId: "shelter-1", status: "SUBMITTED" } }));
+  const db = createDb(client);
+  assert.equal(await db.centreNeeds.getNeedRecord("request-1"), null);
+  await assert.rejects(
+    db.centreNeeds.closeNeed({ needId: "request-1", centreId: "centre-1", actor: { actorUserId: "c", actorRole: "CENTRE" } }),
+    NotFoundError,
+  );
+});
+
+function makeNeedDonationClient(need) {
+  return createMockClient((command) => {
+    if (command instanceof GetCommand) {
+      const key = command.input.Key;
+      if (key.centreId) return { Item: { centreId: key.centreId, status: "ACTIVE", name: "North Centre" } };
+      if (key.requestId) return { Item: need };
+      if (key.donationId) return { Item: undefined };
+    }
+    return {};
+  });
+}
+
+test("donating against a centre need reserves the pledge atomically and validates the match", async () => {
+  const need = { requestId: "need-1", recordType: "CENTRE_NEED", centreId: "centre-1", itemCategory: "SWEATER", requestedQty: 10, pledgedQty: 4, status: "NEED_OPEN", createdAt: "2026-12-17T01:00:00.000Z" };
+  const client = makeNeedDonationClient(need);
+  const db = createDb(client);
+  const actor = { actorUserId: "donor-1", actorRole: "DONOR" };
+  const base = { donorUserId: "donor-1", condition: "GOOD", pickupAddress: "1 Donor Road", centreNeedId: "need-1" };
+
+  const donation = await db.donations.createDonation({ ...base, itemCategory: "SWEATER", quantity: 6, preferredCentreId: "centre-1" }, actor);
+  assert.equal(donation.centreNeedId, "need-1");
+  const items = client.calls.find((command) => command instanceof TransactWriteCommand).input.TransactItems;
+  const pledge = items.find((item) => item.Update && item.Update.TableName === "ShelterRequests").Update;
+  assert.equal(pledge.ExpressionAttributeValues[":qty"], 6);
+  assert.equal(pledge.ExpressionAttributeValues[":maxPledgedBefore"], 4);
+  assert.match(pledge.ConditionExpression, /#status = :open/);
+
+  await assert.rejects(
+    db.donations.createDonation({ ...base, itemCategory: "SWEATER", quantity: 7, preferredCentreId: "centre-1" }, actor),
+    (error) => error instanceof ConflictError && /only needs 6 more/.test(error.message),
+  );
+  await assert.rejects(
+    db.donations.createDonation({ ...base, itemCategory: "BLANKET", quantity: 1, preferredCentreId: "centre-1" }, actor),
+    ValidationError,
+  );
+  await assert.rejects(
+    db.donations.createDonation({ ...base, itemCategory: "SWEATER", quantity: 1, preferredCentreId: "centre-2" }, actor),
+    ValidationError,
+  );
+  need.status = "NEED_CLOSED";
+  await assert.rejects(
+    db.donations.createDonation({ ...base, itemCategory: "SWEATER", quantity: 1, preferredCentreId: "centre-1" }, actor),
+    (error) => error instanceof ConflictError && /closed/.test(error.message),
+  );
+  assert.equal(client.calls.filter((command) => command instanceof TransactWriteCommand).length, 1);
+});
+
+test("a donation without a centre need keeps the original transaction", async () => {
+  const client = makeNeedDonationClient(null);
+  const db = createDb(client);
+  await db.donations.createDonation({
+    donorUserId: "donor-1", condition: "GOOD", pickupAddress: "1 Donor Road",
+    itemCategory: "SWEATER", quantity: 2, preferredCentreId: "centre-1",
+  }, { actorUserId: "donor-1", actorRole: "DONOR" });
+  const items = client.calls.find((command) => command instanceof TransactWriteCommand).input.TransactItems;
+  assert.equal(items.length, 3);
+  assert.equal(items.some((item) => item.Update), false);
+});
+
+test("cancelling or rejecting a need-linked donation releases its pledge in the same transaction", async () => {
+  const donation = {
+    donationId: "donation-1", donorUserId: "donor-1", itemCategory: "SWEATER", quantity: 3,
+    preferredCentreId: "centre-1", centreNeedId: "need-1", status: "PENDING",
+    statusCreatedAt: "PENDING#2026-12-16T00:00:00.000Z#donation-1", createdAt: "2026-12-16T00:00:00.000Z",
+  };
+  const need = { requestId: "need-1", recordType: "CENTRE_NEED", centreId: "centre-1", requestedQty: 10, pledgedQty: 5, status: "NEED_OPEN" };
+  const client = createMockClient((command) => {
+    if (command instanceof GetCommand) {
+      return { Item: command.input.Key.donationId ? donation : need };
+    }
+    return {};
+  });
+  const db = createDb(client);
+  await db.donations.updateStatus({
+    donationId: "donation-1", expectedStatus: "PENDING", status: "CANCELLED",
+    actor: { actorUserId: "donor-1", actorRole: "DONOR" },
+  });
+  const items = client.calls.find((command) => command instanceof TransactWriteCommand).input.TransactItems;
+  const release = items.find((item) => item.Update && item.Update.TableName === "ShelterRequests").Update;
+  assert.equal(release.ExpressionAttributeValues[":qty"], 3);
+  assert.match(release.UpdateExpression, /#pledgedQty - :qty/);
+
+  await assert.rejects(db.donations.updateStatus({
+    donationId: "donation-1", expectedStatus: "PENDING", status: "APPROVED",
+    changes: { preferredCentreId: "centre-2" },
+    actor: { actorUserId: "admin-1", actorRole: "ADMIN" },
+  }), ValidationError);
+});

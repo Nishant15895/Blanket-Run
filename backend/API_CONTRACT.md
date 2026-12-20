@@ -39,7 +39,8 @@ On AWS Lambda, session cookies are emitted with `SameSite=None; Secure; HttpOnly
 |---|---|---|
 | `GET /centres` | Public | List active centres for selection. |
 | `POST /donations/uploads` | DONOR | Create a five-minute S3 `PUT` URL scoped to that donor. Accept `{ "contentType": "image/jpeg", "sizeBytes": 1234 }`; JPEG, PNG, and WebP up to 10 MiB are accepted. Upload the exact declared length and returned content type, then store the returned `objectKey` in `photoUrls`. |
-| `POST /donations` | DONOR | Create a PENDING donation. The donor identity is derived from the verified token; photo keys must be under that donor's upload prefix. Categories accept `Blankets`, `Jackets`, `Sweaters`, and `Other winter essentials` (stored as canonical keys); `Gently used` maps to `GOOD`, and `New` maps to `NEW`. Use the `centreId` from `GET /centres` as `preferredCentreId`. |
+| `POST /donations` | DONOR | Create a PENDING donation. The donor identity is derived from the verified token; photo keys must be under that donor's upload prefix. Categories accept `Blankets`, `Jackets`, `Sweaters`, and `Other winter essentials` (stored as canonical keys); `Gently used` maps to `GOOD`, and `New` maps to `NEW`. Use the `centreId` from `GET /centres` as `preferredCentreId`. Optional `centreNeedId` (from `GET /needs`) donates against a centre request: the item type and centre must match the request, the quantity must not exceed what is still needed, and the pledge is reserved in the same transaction (`409` if the request was filled or closed meanwhile). Cancelling or rejecting the donation releases the pledge. |
+| `GET /needs` | DONOR only | Open centre requests from every active centre that still need items: `needId`, `centreId`, `centreName`, `centreAddress`, `itemCategory`, `requestedQty`, `pledgedQty`, `remainingQty`, `description`. |
 | `GET /donations` | DONOR | List only the caller's donations. |
 | `GET /donations/{donationId}` | DONOR | Get a donation only if owned by the caller. |
 | `GET /donations/{donationId}/photos` | DONOR owner, ADMIN, assigned active CENTRE manager (approved/pickup/received status) | Read the full donation record and return `{ photos: [{ url }], expiresIn: 300 }` using private S3 presigned GET links. URLs are not persisted; the response is not cacheable. Returns 404 for inaccessible or missing donations. |
@@ -85,6 +86,9 @@ Collection-centre workflows require an ACTIVE `CENTRE` user with `centreId` assi
 | `POST /centre/donations/{donationId}/pickup-task` | Assigned centre | Make an already APPROVED donation available for pickup. Creates the OPEN task and moves the donation to `PICKUP_ASSIGNED` atomically. |
 | `GET /centre/pickup-tasks?status=AWAITING_CENTRE_CONFIRMATION` | Assigned centre | List delivered donation pickups awaiting the manager's confirmation, with donation and volunteer details. `status=COMPLETED` returns recent confirmed pickups. |
 | `GET /centre/notifications` | Assigned centre | Read persisted in-app activity notifications for donations picked up and on the way to this centre. Each item has `read: boolean`; dismissed notifications are omitted. |
+| `POST /centre/needs` | Assigned centre | Send requests for donations: `{ "items": [{ "itemCategory": "SWEATER", "requestedQty": 10, "description": "Kids sizes" }, { "itemCategory": "BLANKET", "requestedQty": 5 }] }` (or a single item's fields). Each item type becomes its own request (one item type at most once per call, up to 10 items). Stored in the ShelterRequests table as `recordType: CENTRE_NEED` with statuses `NEED_OPEN`/`NEED_CLOSED`, which shelter-request routes ignore. |
+| `GET /centre/needs` | Assigned centre | The centre's own requests, open and closed (`?status=OPEN` or `CLOSED` to filter). |
+| `PATCH /centre/needs/{needId}/close` | Assigned centre | Close one of the centre's open requests so donors no longer see it. |
 | `POST /centre/notifications/read` | Assigned centre | Mark `{ "logIds": ["..."] }` (1–50 ids) as read. Stored on the centre record (`notificationReadIds`); activity logs, tasks and donations are not changed. |
 | `POST /centre/notifications/dismiss` | Assigned centre | Dismiss `{ "logIds": ["..."] }` (1–50 ids) so they no longer appear. Stored on the centre record (`notificationDismissedIds`). |
 | `POST /centre/pickup-tasks/{taskId}/confirm-receipt` | Assigned centre | Confirm receipt with `{ "actualReceivedQty": 3 }`. Updates task, donation and inventory atomically; creates the existing centre/category inventory item if absent, and requires the quantity to match the donation. |
@@ -106,7 +110,7 @@ Collection-centre workflows require an ACTIVE `CENTRE` user with `centreId` assi
 
 | Method and path | Purpose |
 |---|---|
-| `GET /volunteer/tasks/available` | List OPEN tasks. |
+| `GET /volunteer/tasks/available` | List OPEN tasks. Volunteer task lists (available, assigned, history) return only `taskId`, `taskType`, `status`, `quantity`, `goods` (`itemCategory`, `quantity`, `condition`, `description`), `pickupAddress`, `dropoffAddress`, optional `pickupName`/`dropoffName`, and timestamps; internal record ids and donor data are not included. |
 | `GET /volunteer/tasks/assigned` | List the caller's CLAIMED, IN_PROGRESS, PICKED_UP, and AWAITING_CENTRE_CONFIRMATION tasks. |
 | `GET /volunteer/tasks/history` | List the caller's completed tasks. |
 | `POST /volunteer/tasks/{taskId}/claim` | Claim an OPEN task using a conditional transaction. |

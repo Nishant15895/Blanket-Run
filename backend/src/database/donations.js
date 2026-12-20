@@ -19,6 +19,7 @@ const {
   validatePhotoKeys,
 } = require("./shared");
 const { ConflictError, NotFoundError, ValidationError } = require("./errors");
+const { NEED_STORED_STATUSES, isCentreNeed } = require("./centreNeeds");
 
 const DONATION_STATUSES = Object.freeze([
   "PENDING",
@@ -45,6 +46,45 @@ function createDonationsRepository(dependencies) {
 
   async function getDonation(donationId) {
     return getByKey(client, tableName, { donationId: requireString(donationId, "donationId") });
+  }
+
+  // A donation made against a centre request must stay with that centre.
+  function assertCentreUnchangedForNeed(current, validatedChanges) {
+    if (
+      current.centreNeedId
+      && validatedChanges.preferredCentreId !== undefined
+      && validatedChanges.preferredCentreId !== current.preferredCentreId
+    ) {
+      throw new ValidationError("This donation was made for a centre request, so its centre cannot be changed");
+    }
+  }
+
+  // Transaction item that returns a donation's pledged quantity to its centre request
+  // (used when the donation is rejected or cancelled). Returns null when nothing to release.
+  async function pledgeReleaseItem(donation) {
+    if (!donation.centreNeedId) return null;
+    const need = await getByKey(client, tables.shelterRequests, { requestId: donation.centreNeedId });
+    if (!isCentreNeed(need) || !Number.isSafeInteger(need.pledgedQty) || need.pledgedQty < donation.quantity) {
+      return null;
+    }
+    return {
+      Update: {
+        TableName: tables.shelterRequests,
+        Key: { requestId: need.requestId },
+        UpdateExpression: "SET #pledgedQty = #pledgedQty - :qty, #updatedAt = :updatedAt",
+        ConditionExpression: "#recordType = :recordType AND #pledgedQty >= :qty",
+        ExpressionAttributeNames: {
+          "#pledgedQty": "pledgedQty",
+          "#updatedAt": "updatedAt",
+          "#recordType": "recordType",
+        },
+        ExpressionAttributeValues: {
+          ":qty": donation.quantity,
+          ":updatedAt": isoTimestamp(now),
+          ":recordType": need.recordType,
+        },
+      },
+    };
   }
 
   function validateDonationChanges(changes) {
@@ -85,6 +125,28 @@ function createDonationsRepository(dependencies) {
       throw new ValidationError("preferredCentreId must reference an active collection centre");
     }
 
+    let need = null;
+    if (input.centreNeedId !== undefined && input.centreNeedId !== null && input.centreNeedId !== "") {
+      const centreNeedId = requireString(input.centreNeedId, "centreNeedId");
+      need = await getByKey(client, tables.shelterRequests, { requestId: centreNeedId });
+      if (!isCentreNeed(need)) throw new NotFoundError("Centre request not found");
+      if (need.status !== NEED_STORED_STATUSES.OPEN) {
+        throw new ConflictError("This centre request is closed");
+      }
+      if (need.centreId !== preferredCentreId) {
+        throw new ValidationError("The donation must go to the centre that made the request");
+      }
+      if (need.itemCategory !== itemCategory) {
+        throw new ValidationError("The donation item type must match the centre request");
+      }
+      const pledged = Number.isSafeInteger(need.pledgedQty) ? need.pledgedQty : 0;
+      const remaining = need.requestedQty - pledged;
+      if (remaining <= 0) throw new ConflictError("This centre request has already been filled");
+      if (quantity > remaining) {
+        throw new ConflictError(`This centre request only needs ${remaining} more`);
+      }
+    }
+
     const createdAt = isoTimestamp(now);
     const donation = {
       donationId,
@@ -105,6 +167,7 @@ function createDonationsRepository(dependencies) {
     if (input.photoUrls !== undefined) {
       donation.photoUrls = validatePhotoKeys(input.photoUrls);
     }
+    if (need) donation.centreNeedId = need.requestId;
 
     const activity = makeActivityLog({
       ...actor,
@@ -112,9 +175,9 @@ function createDonationsRepository(dependencies) {
       targetType: "DONATION",
       targetId: donationId,
       summary: "Donation submitted",
-      details: { itemCategory, quantity },
+      details: { itemCategory, quantity, ...(need ? { centreNeedId: need.requestId } : {}) },
     }, dependencies);
-    await sendTransactionOrConflict(client, [
+    const transactItems = [
       {
         ConditionCheck: {
           TableName: tables.centres,
@@ -133,7 +196,40 @@ function createDonationsRepository(dependencies) {
         },
       },
       activityPut(tables.activityLogs, activity),
-    ], "Donation or preferred centre changed while submitting");
+    ];
+    if (need) {
+      // Reserve the pledge atomically: fails if the request was closed or another donor
+      // pledged enough in the meantime to leave less than this quantity.
+      transactItems.push({
+        Update: {
+          TableName: tables.shelterRequests,
+          Key: { requestId: need.requestId },
+          UpdateExpression: "SET #pledgedQty = if_not_exists(#pledgedQty, :zero) + :qty, #updatedAt = :updatedAt",
+          ConditionExpression: "#status = :open AND #recordType = :recordType AND (attribute_not_exists(#pledgedQty) OR #pledgedQty <= :maxPledgedBefore)",
+          ExpressionAttributeNames: {
+            "#pledgedQty": "pledgedQty",
+            "#updatedAt": "updatedAt",
+            "#status": "status",
+            "#recordType": "recordType",
+          },
+          ExpressionAttributeValues: {
+            ":zero": 0,
+            ":qty": quantity,
+            ":updatedAt": createdAt,
+            ":open": NEED_STORED_STATUSES.OPEN,
+            ":recordType": need.recordType,
+            ":maxPledgedBefore": need.requestedQty - quantity,
+          },
+        },
+      });
+    }
+    await sendTransactionOrConflict(
+      client,
+      transactItems,
+      need
+        ? "The centre request was filled or closed while you were donating; refresh and try again"
+        : "Donation or preferred centre changed while submitting",
+    );
     return donation;
   }
 
@@ -193,6 +289,7 @@ function createDonationsRepository(dependencies) {
     changes = {},
   }) {
     const validatedChanges = validateDonationChanges(changes);
+    assertCentreUnchangedForNeed(current, validatedChanges);
     const donation = { ...current, ...validatedChanges };
     const assignedCentreId = requireString(centreId || donation.preferredCentreId, "centreId");
     if (donation.preferredCentreId !== assignedCentreId) {
@@ -336,9 +433,11 @@ function createDonationsRepository(dependencies) {
     if (current.status !== "PENDING") {
       throw new ConflictError("Only pending donations can be approved");
     }
+    const approvalChanges = validateDonationChanges(changes);
+    assertCentreUnchangedForNeed(current, approvalChanges);
     const updatedDonation = {
       ...current,
-      ...validateDonationChanges(changes),
+      ...approvalChanges,
     };
     if (
       !DONATION_TRANSITIONS.PENDING.includes("APPROVED")
@@ -401,7 +500,9 @@ function createDonationsRepository(dependencies) {
       ":expectedStatusCreatedAt": current.statusCreatedAt,
     };
     let updateExpression = "SET #status = :status, #statusCreatedAt = :statusCreatedAt, #updatedAt = :updatedAt";
-    for (const [field, value] of Object.entries(validateDonationChanges(changes))) {
+    const statusChanges = validateDonationChanges(changes);
+    assertCentreUnchangedForNeed(current, statusChanges);
+    for (const [field, value] of Object.entries(statusChanges)) {
       const nameKey = `#${field}`;
       const valueKey = `:${field}`;
       names[nameKey] = field;
@@ -425,6 +526,7 @@ function createDonationsRepository(dependencies) {
       summary: `Donation status changed to ${status}`,
     }, dependencies);
 
+    const releaseItem = ["REJECTED", "CANCELLED"].includes(status) ? await pledgeReleaseItem(current) : null;
     try {
       await sendTransactionOrConflict(client, [
         {
@@ -438,6 +540,7 @@ function createDonationsRepository(dependencies) {
           },
         },
         activityPut(tables.activityLogs, activity),
+        ...(releaseItem ? [releaseItem] : []),
       ], "Donation status changed concurrently");
     } catch (error) {
       asConflict(error, "Donation status changed concurrently");

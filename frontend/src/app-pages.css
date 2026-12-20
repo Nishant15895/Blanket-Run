@@ -162,6 +162,20 @@
 .centre-notification-text { flex: 1 1 220px; min-width: 0; }
 .centre-notification .btn { min-height: 44px; }
 .centre-notification-read { border: 1px solid var(--border); background: var(--surface-2); color: var(--text-muted); }
+.centre-needs-panel { margin-bottom: 20px; }
+.centre-needs-panel h2 { display: flex; align-items: center; gap: 8px; }
+.centre-need-form { display: flex; flex-direction: column; gap: 12px; margin: 16px 0 8px; }
+.centre-need-row { display: grid; grid-template-columns: minmax(150px, 1fr) minmax(0, 2fr); gap: 10px; align-items: end; }
+.centre-need-row label { display: flex; flex-direction: column; gap: 6px; color: var(--text); font-size: 14px; font-weight: 650; }
+.centre-need-card h3 { color: var(--heading); font-size: 18px; }
+.centre-need-description { overflow-wrap: anywhere; color: var(--text); }
+.centre-need-closed { margin-top: 16px; color: var(--text); }
+.centre-need-closed summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; font-weight: 650; }
+.centre-need-closed ul { margin: 4px 0 0; padding-left: 20px; display: flex; flex-direction: column; gap: 6px; }
+.task-goods { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border-radius: 10px; background: var(--surface-2); }
+.task-goods strong { color: var(--heading); font-size: 17px; }
+.task-goods p { margin: 0; overflow-wrap: anywhere; }
+@media (max-width: 560px) { .centre-need-row { grid-template-columns: 1fr; } }
 .centre-pickup-heading { justify-content: space-between; margin: 18px 0 12px; }
 .centre-pickup-task { min-width: 0; align-self: stretch; }
 .centre-pickup-task p { overflow-wrap: anywhere; }
