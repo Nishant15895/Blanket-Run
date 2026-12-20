@@ -1,6 +1,6 @@
 
 import { useCallback, useEffect, useState } from 'react'
-import { ArrowRight, CheckCircle2, ClipboardList, Hand, MapPin, RefreshCw } from 'lucide-react'
+import { ArrowRight, CheckCircle2, ClipboardList, Hand, MapPin, Package, RefreshCw } from 'lucide-react'
 import { apiRequest } from '../services/api'
 import { useToast } from '../context/toast'
 
@@ -14,14 +14,24 @@ type TaskStatus =
   | 'CANCELLED'
 type TaskType = 'DONATION_PICKUP' | 'DONATION_DELIVERY'
 
+interface TaskGoods {
+  itemCategory?: string
+  quantity?: number
+  condition?: string
+  description?: string
+}
+
+/** What the API sends volunteers: the goods plus where to collect and drop them. */
 interface VolunteerTask {
   taskId: string
   taskType: TaskType
-  relatedRecordId: string
-  centreId: string
   status: TaskStatus
-  volunteerUserId?: string
   quantity?: number
+  goods?: TaskGoods
+  pickupAddress?: unknown
+  dropoffAddress?: unknown
+  pickupName?: string
+  dropoffName?: string
   locations?: Record<string, unknown>
   pickedUpAt?: string
   deliveredAt?: string
@@ -116,6 +126,34 @@ function taskLocations(locations?: Record<string, unknown>) {
       address: locationValueText(value),
     }))
     .filter((location) => location.address)
+}
+
+const GOODS_LABELS: Record<string, string> = {
+  BLANKET: 'Blankets',
+  JACKET: 'Jackets',
+  SWEATER: 'Sweaters',
+  OTHER_WINTER_ESSENTIALS: 'Other winter essentials',
+}
+
+function goodsName(goods?: TaskGoods) {
+  if (!goods?.itemCategory) return 'Donated goods'
+  return GOODS_LABELS[goods.itemCategory] ?? locationLabel(goods.itemCategory.toLowerCase())
+}
+
+function conditionText(condition: string) {
+  return condition.charAt(0) + condition.slice(1).toLowerCase()
+}
+
+function taskStops(task: VolunteerTask) {
+  const pickup = locationValueText(task.pickupAddress)
+  const dropoff = locationValueText(task.dropoffAddress)
+  if (pickup || dropoff) {
+    return [
+      { label: task.pickupName ? `Pick up from ${task.pickupName}` : 'Pickup address', address: pickup || 'Not provided' },
+      { label: task.dropoffName ? `Drop off at ${task.dropoffName}` : 'Drop-off address', address: dropoff || 'Not provided' },
+    ]
+  }
+  return taskLocations(task.locations)
 }
 
 function taskLabel(type: TaskType) {
@@ -280,28 +318,28 @@ export default function PickupBoardPage() {
       ) : (
         <div className="card-grid">
           {tasks.map(task => {
-            const locations = taskLocations(task.locations)
+            const locations = taskStops(task)
+            const goodsQty = task.goods?.quantity ?? task.quantity
             return (
             <article className="card bundle-card" key={task.taskId}>
               <header className="card-header">
                 <div>
                   <h2>{taskLabel(task.taskType)}</h2>
-                  <p className="muted">Task ID: {task.taskId}</p>
+                  <p className="muted">Posted {new Date(task.createdAt).toLocaleDateString()}</p>
                 </div>
                 <span className={`status-badge status-${task.status.toLowerCase()}`}>
                   {task.status.replaceAll('_', ' ')}
                 </span>
               </header>
 
-              <p>
-                <strong>Quantity:</strong> {task.quantity ?? 'Not specified'}
-              </p>
-              <p>
-                <strong>Centre ID:</strong> {task.centreId}
-              </p>
-              <p>
-                <strong>Related record:</strong> {task.relatedRecordId}
-              </p>
+              <div className="task-goods">
+                <strong>
+                  <Package size={17} aria-hidden="true" /> {goodsName(task.goods)}
+                  {goodsQty !== undefined ? ` × ${goodsQty}` : ''}
+                </strong>
+                {task.goods?.condition && <p className="muted">Condition: {conditionText(task.goods.condition)}</p>}
+                {task.goods?.description && <p>{task.goods.description}</p>}
+              </div>
 
               {locations.length > 0 ? (
                 <ul className="task-location-list">
@@ -396,13 +434,6 @@ export default function PickupBoardPage() {
                 </p>
               )}
 
-              {tab === 'assigned'
-                && task.taskType === 'DONATION_PICKUP'
-                && task.status === 'IN_PROGRESS' && (
-                <p className="need-hint">
-                  This pickup has an unexpected status and needs administrator review. No pickup action is available.
-                </p>
-              )}
             </article>
             )
           })}
