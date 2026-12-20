@@ -957,7 +957,8 @@ test("volunteer pickup confirmation records pickup and notifies the assigned cen
   assert.equal(items.length, 5);
   assert.equal(items[0].Update.TableName, "Tasks");
   assert.equal(items[1].Update.TableName, "Donations");
-  assert.match(items[0].Update.ConditionExpression, /#status = :claimed/);
+  assert.match(items[0].Update.ConditionExpression, /#status = :expectedStatus/);
+  assert.equal(items[0].Update.ExpressionAttributeValues[":expectedStatus"], "CLAIMED");
   assert.match(items[0].Update.ConditionExpression, /#volunteerUserId = :volunteerUserId/);
   assert.match(items[1].Update.ConditionExpression, /#status = :pickupAssigned/);
   assert.equal(items[0].Update.ExpressionAttributeValues[":pickedUp"], "PICKED_UP");
@@ -1235,11 +1236,17 @@ test("pickup transitions reject another volunteer and centre confirmation reject
     centreId: "centre-2",
     actor: { actorUserId: "centre-manager", actorRole: "CENTRE" },
   }), NotFoundError);
+  // Legacy IN_PROGRESS pickups can be resumed, but only by the assigned volunteer.
   task.status = "IN_PROGRESS";
   await assert.rejects(db.tasks.confirmDonationPickup({
     taskId: task.taskId,
+    actor: { actorUserId: "volunteer-2", actorRole: "VOLUNTEER" },
+  }), ConflictError);
+  task.status = "PICKED_UP";
+  await assert.rejects(db.tasks.confirmDonationPickup({
+    taskId: task.taskId,
     actor: { actorUserId: "volunteer-1", actorRole: "VOLUNTEER" },
-  }), (error) => error instanceof ConflictError && /must be CLAIMED/.test(error.message));
+  }), (error) => error instanceof ConflictError && /no longer awaiting pickup/.test(error.message));
   assert.equal(client.calls.filter((command) => command instanceof TransactWriteCommand).length, 0);
 });
 
