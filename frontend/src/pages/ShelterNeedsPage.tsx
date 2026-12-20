@@ -14,6 +14,7 @@ import {
 import { friendlyMessage } from '../services/errors'
 import { EmptyState, ErrorState, LoadingState } from '../components/common/States'
 import CentrePickupConfirmations from '../components/dashboard/CentrePickupConfirmations'
+import CentreNeedsPanel from '../components/dashboard/CentreNeedsPanel'
 
 const categories = [
   { value: 'BLANKET', label: 'Blankets' },
@@ -215,7 +216,10 @@ export default function ShelterNeedsPage() {
       )}
 
       {isAssignedCentre && centreStatus === 'ACTIVE' && (
-        <CentrePickupConfirmations />
+        <>
+          <CentreNeedsPanel />
+          <CentrePickupConfirmations />
+        </>
       )}
 
       {awaitingCentreActivation ? (
